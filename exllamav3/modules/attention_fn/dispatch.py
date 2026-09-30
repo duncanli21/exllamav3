@@ -1,5 +1,6 @@
 import torch
 from ...cache import CacheLayer, Cache, CacheLayer_quant
+from ...util.backend import sdpa_prefill
 from .common import AttnArgs, AttnFn
 from .bighead_scalar import fn_bighead_scalar_attn
 from .torch import fn_torch_sdpa_fallback_cache, fn_torch_sdpa_fallback_nocache, fn_torch_reference
@@ -182,6 +183,10 @@ def attn_dispatch(
     # and would accept them as cache-less)
     candidates = _fns_qc if q_cache is not None else attn_fns
     hint_key = "fn_qc" if q_cache is not None else "fn"
+    # sm_75: cache-less calls (vision towers, warmup) go through SDPA first; the Triton prefill kernel runs
+    # ~100x slower on Turing at a 3200-patch, head_dim 72 image (263 ms vs 2.9 ms per layer)
+    if q_cache is None and sdpa_prefill(q.device):
+        candidates, hint_key = [fn_torch_sdpa_fallback_nocache] + attn_fns, "fn_sdpa_nc"
     if args.per_query():
         candidates, hint_key = (_fns_per_query_qc, "fn_pq_qc") if q_cache is not None else (_fns_per_query, "fn_pq")
 
