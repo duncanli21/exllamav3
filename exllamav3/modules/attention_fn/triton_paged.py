@@ -1286,6 +1286,20 @@ def _decode_split_body(
                             other=0.0,
                         )
                         scores = tl.dot(r_tile, b_tile, acc=scores)
+                    elif T_W == 0:
+                        # Multi-query, T_W == 0 (sm_75): the bias of row r and key n is the bank column of their
+                        # distance, sum_d r[r, d] * bank_rev[d, REL_EXTENT - 1 - (q_abs[r] - n)], accumulated in fp32 one
+                        # d at a time from L1-resident bank rows. The (BLOCK_ROWS, T_W) product and its tl.gather
+                        # below keep a second scores-sized slab live, which spills on 64K-register Turing SMs
+                        # (q_len >= 3: hundreds of spilled registers, 3-10x slower at long contexts)
+                        rev = (REL_EXTENT - 1) - (q_abs[:, None] - offs_n[None, :])
+                        b_mask = valid_row[:, None] & (rev >= 0) & (rev < REL_EXTENT)
+                        bias = tl.zeros((BLOCK_ROWS, BLOCK_N), tl.float32)
+                        for dd in tl.static_range(D_REL):
+                            r_d = tl.load(rel + r_base + dd, mask=valid_row, other=0.0).to(tl.float32)
+                            b_d = tl.load(rel_bank + dd * REL_EXTENT + rev, mask=b_mask, other=0.0).to(tl.float32)
+                            bias += r_d[:, None] * b_d
+                        scores += bias * 1.4426950408889634
                     else:
                         rev_base = (REL_EXTENT - 1 - q_abs_0) + n0 - (q_len - 1)
                         rev_cols = rev_base + tl.arange(0, T_W)
@@ -1621,6 +1635,31 @@ def _paged_attn_decode_combine_kernel_pq(
     )
 
 
+def pq_multi_decode_config(device, block_n: int, num_warps: int, num_stages: int) -> tuple[int, int, int]:
+    """(block_n, num_warps, num_stages) of the split kernel for a multi-query (q_len > 1) factored rel-bias decode,
+    from the device's single-query config. CUDA: 8 warps / 1 stage, which keeps the gathered bank slab out of local
+    memory on Ampere and later. sm_75 (EXL3_PQ_TILE16): 16-key tiles at 4 warps / 1 stage. The 64-key tile spills
+    hundreds of registers there from q_len 3 on (ptxas settles at 64-128 registers for q_len >= 6), which makes the
+    kernel 3-10x slower and the cost grow with context: Inkling verify steps of 6-8 tokens at 5K context ran ~3x
+    slower per round than 5-token ones"""
+    if ROCM:
+        return block_n, num_warps, num_stages
+    from ...util.turing import turing_flag
+    if turing_flag("PQ_TILE16", device):
+        return min(block_n, 16), 4, 1
+    return block_n, 8, 1
+
+
+def rel_gather_width(device, block_n: int, q_len: int) -> int:
+    """T_W of the multi-query (q_len > 1) factored rel-bias decode: the width of the bank slab gathered per row,
+    next_pow2(block_n + q_len - 1), or 0 for the per-d accumulation from the bank (EXL3_REL_FMA, default on sm_75,
+    where the slab and its gather spill registers and the split kernel runs 3-10x slower at long contexts)"""
+    from ...util.turing import turing_flag
+    if turing_flag("REL_FMA", device):
+        return 0
+    return triton.next_power_of_2(block_n + max(q_len - 1, 0))
+
+
 def decode_row_layout(q_len: int, group_size: int, hd_pad: int) -> tuple[int, int]:
     """(BLOCK_ROWS, row blocks per kv head) for the decode split / combine kernels.
 
@@ -1741,9 +1780,8 @@ def paged_attn_triton_decode(
     # K + V tiles in smem across num_stages; on small-smem devices the ladder halves the kv tile. Tile and
     # launch shape per backend / architecture (util/backend.py) unless the caller sets them
     cfg_block_n, cfg_warps, cfg_stages = attn_decode_config(q.device, hd_pad)
-    if d_rel > 0 and q_len > 1 and not ROCM:
-        # Multi-query factored bias gathers a (BLOCK_ROWS, T_W) fp16 slab: 8 warps / 1 stage avoids spills
-        cfg_warps, cfg_stages = 8, 1
+    if d_rel > 0 and q_len > 1:
+        cfg_block_n, cfg_warps, cfg_stages = pq_multi_decode_config(q.device, cfg_block_n, cfg_warps, cfg_stages)
     if num_warps is None:
         num_warps = cfg_warps
     if num_stages is None:
@@ -1779,7 +1817,7 @@ def paged_attn_triton_decode(
         else:
             partial_o = q   # unused
             partial_ml = q  # unused
-        t_w = triton.next_power_of_2(block_n + max(q_len - 1, 0)) if (d_rel > 0 and q_len > 1) else 16
+        t_w = rel_gather_width(q.device, block_n, q_len) if (d_rel > 0 and q_len > 1) else 16
         args = (
             q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
             k_scales, v_scales, h32,
