@@ -2647,6 +2647,8 @@ def _prefill_rel_rolling_loop(
     BLOCK_N: tl.constexpr,
     REL_EXTENT: tl.constexpr,
 ):
+    # The bias gather below indexes T_hi/T_lo by (row - col) mod BLOCK_N: only square tiles are correct
+    tl.static_assert(BLOCK_M == BLOCK_N)
     offs_d = tl.arange(0, HD_PAD)
     d_mask = offs_d < head_dim
     offs_r = tl.arange(0, D_REL_PAD)
@@ -3151,9 +3153,10 @@ def paged_attn_triton_prefill(
             else:
                 far_acc = far_m = far_l = q
 
-            # sm_75: the smallest stock tile (64x64, 4 warps, 1 stage) needs ~68 KB; down to 16x16 fits
+            # sm_75: the smallest stock tile (64x64, 4 warps, 1 stage) needs ~68 KB. The rolling bias slabs need
+            # BLOCK_M == BLOCK_N (see _prefill_rel_rolling_loop), so the ladder steps down through square tiles only
             near_cands = (
-                [(64, 32, 4, 1), (32, 32, 4, 1), (32, 16, 4, 1), (16, 16, 4, 1)]
+                [(32, 32, 4, 2), (32, 32, 4, 1), (16, 16, 4, 1)]
                 if device_capability(q.device) == (7, 5) else
                 [(64, 64, 8, 2), (64, 64, 8, 1), (64, 64, 4, 1)]
             )
