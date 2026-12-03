@@ -16,6 +16,14 @@
 #include "../dsa_topk.cuh"
 #include "../attn_res.cuh"
 #include "../gdn.cuh"
+#include "../quant/exl3_devctx.cuh"
+
+// Rows up to which the sliced Q/K/V(/G) bundle runs as one mgemm: on sm_75 the split-k GEMV's range (m <= 16, the
+// sliced mode of exl3_gemv_sk_kernel.cuh); more rows take the separate projections, as without the bundle
+static int qkv_max_rows(const at::Tensor& x)
+{
+    return DevCtx::instance().get_cc(x.get_device()) == CC_OLD ? 16 : 32;
+}
 
 // Whether separate query, key and value inputs are consecutive slabs of one tensor, in that order (as the
 // residual site hands over its three normed mixes)
@@ -624,7 +632,7 @@ void BC_Attention::run_gr
     // Q (and gate) projections into the static buffers
     at::Tensor xh_q = xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs});
     bool use_qg_mgemm = gate_mode == 2 && qg_ptrs_trellis.has_value() && R <= 32;
-    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && (!split_in || stacked_in);
+    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= qkv_max_rows(x) && (!split_in || stacked_in);
     if (use_qkv)
     {
         // Q, K, V (and a quantized full gate) as one sliced mgemm; the K/V section below is
@@ -1191,7 +1199,7 @@ void BC_Attention::run
     if (staged)
         params.emplace_back(GP_copy2d_src, (void*) x.data_ptr());
 
-    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && (!split_in || stacked_in);
+    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= qkv_max_rows(x) && (!split_in || stacked_in);
     // (separate inputs are never staged)
     void* xkptr = split_in ? (void*) xk.value().data_ptr() : xptr;
     void* xvptr = split_in ? (void*) xv.value().data_ptr() : xptr;

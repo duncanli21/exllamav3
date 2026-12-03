@@ -1,0 +1,28 @@
+# The inkling image (localhost/exl3-turing:inkling: CUDA 13.0, torch 2.9.1, TabbyAPI 4d49d47) with the engine
+# replaced by a source tree of this repository (branch turing-kernels: inkling-integ3 + the sm_75 decode kernels)
+# and its extension rebuilt for sm_75 only. Separate tag; never overwrites :inkling or :latest.
+#
+# Build (CPU-heavy: ~20 min on 6 cores), from a clean export of the branch:
+#
+#   ctx=$(mktemp -d)
+#   git -C ~/llm-bench/exl3/work/TuringKernels archive turing-kernels | tar -x -C "$ctx"
+#   sudo podman build --cpuset-cpus 0-5 --build-arg MAX_JOBS=6 \
+#       -t localhost/exl3-turing:inkling-kern -f "$ctx/contrib/turing-kernels/Containerfile" "$ctx"
+#   rm -rf "$ctx"
+#
+# Run it as the inkling image (IMAGE=localhost/exl3-turing:inkling-kern run-tabby.sh ...). Mount no older
+# exllamav3 package over /opt/exllamav3/exllamav3: the extension's signatures changed with this tree (attn_res_gate
+# takes fp16 weights, the gate scratch holds partial vectors), so the Python package must be this tree's.
+FROM localhost/exl3-turing:inkling
+
+ARG MAX_JOBS=6
+COPY . /opt/exllamav3-src
+RUN cd /opt/exllamav3 \
+    && rm -rf exllamav3 build exllamav3_ext*.so \
+    && cp -a /opt/exllamav3-src/. /opt/exllamav3/ \
+    && rm -rf /opt/exllamav3-src \
+    && TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS=${MAX_JOBS} pip install --no-build-isolation --no-deps -e . \
+    && python3 /opt/multigpu_fix_inkling.py \
+    && ls /opt/exllamav3/exllamav3_ext*.so
+
+WORKDIR /opt/tabbyAPI

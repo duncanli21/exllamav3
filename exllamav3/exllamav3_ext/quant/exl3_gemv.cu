@@ -27,21 +27,6 @@ kernel, as do other architectures (Ada/Blackwell are memory-bound here and keep 
 kernel), bpw != 4, and m > 8.
 */
 
-static int exl3_gemv_env_mode()
-{
-    const char* env = std::getenv("EXL3_GEMV");
-    if (!env) return 1;
-    return atoi(env);
-}
-
-// sm_75 split-k GEMV (exl3_gemv_sk_kernel.cuh): EXL3_GEMV_SK = 0 disables it, unset/1 = on
-static int exl3_gemv_sk_env_mode()
-{
-    const char* env = std::getenv("EXL3_GEMV_SK");
-    if (!env) return 1;
-    return atoi(env);
-}
-
 // -1 = default per bits, 0 = force shuffle extraction, 1 = force smem staging (testing)
 static int exl3_gemv_env_smem()
 {

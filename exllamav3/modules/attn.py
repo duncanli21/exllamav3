@@ -9,6 +9,7 @@ from ..constants import PAGE_SIZE
 from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
+from ..util.turing import sliced_gemv_sk
 from ..model.model_tp_alloc import TPAllocation, TPReplicated, tp_add_layer, tp_layer_key, tp_attn_replicated
 from ..util import profile_opt
 import os
@@ -289,6 +290,7 @@ class Attention(Module):
         self.prealloc_kv_1 = None
         self.multi_qkv = None
         self.multi_qkv_bc = None
+        self.qkv_max_rows = 32
         self.prealloc_qkvh_1 = None
         self.prealloc_qkv_out_1 = None
         self.prealloc_qkv_cptrs_1 = None
@@ -561,8 +563,12 @@ class Attention(Module):
                 self.multi_qkv = None
             # The unfusing policy (int8 GEMV vs batched MGEMM) judges whether a matrix is wide
             # enough to fill the GPU on its own: for the bundle that is a slice, not the widest
-            # projection, since equal-width slices are what restore utilization
-            if self.multi_qkv is not None and not self.config.infer_params.use_mgemm(
+            # projection, since equal-width slices are what restore utilization. On sm_75 the
+            # sliced mgemm runs on the split-k GEMV (one launch for every projection, up to 16 rows)
+            self.qkv_max_rows = 32
+            if self.multi_qkv is not None and sliced_gemv_sk(device, self.multi_qkv.K, self.multi_qkv.mcg, self.multi_qkv.mul1):
+                self.qkv_max_rows = 16
+            elif self.multi_qkv is not None and not self.config.infer_params.use_mgemm(
                 self.multi_qkv.K, self.multi_qkv.width, self.multi_qkv.mul1, device,
             ):
                 self.multi_qkv = None
@@ -705,7 +711,7 @@ class Attention(Module):
         bsz, q_len, dim = x.shape
         x_in = (x, x)
 
-        if self.multi_qkv is not None and bsz * q_len <= 32:
+        if self.multi_qkv is not None and bsz * q_len <= self.qkv_max_rows:
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 

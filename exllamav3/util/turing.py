@@ -20,6 +20,7 @@ SM75_DEFAULTS = {
     "GDN_O_CUDA": 1,      # gated delta rule output stage on the gdno75 kernel (before GDN_O_TORCH)
     "REL_FMA": 1,         # multi-query rel-bias decode: bias accumulated from the bank per d, no gathered slab
     "PQ_TILE16": 1,       # multi-query rel-bias decode: 16-key tiles, 4 warps (the 64-key tile spills, 3-10x slower)
+    "QKV_SK": 1,          # attention projection bundle (q, k, v, gate, rel) as one sliced mgemm on the split-k GEMV
     # EXL3_HGEMM_F16 (fp16-accumulate reconstruct GEMMs, default 2 on sm_75) is read by the extension, and
     # EXL3_MGEMM (fused multi-projection GEMMs, default 0 = unfused on sm_75) by model/config.py
 }
@@ -63,3 +64,17 @@ def turing_flag(name: str, device = None) -> int:
     if not torch.cuda.is_available():
         return 0
     return SM75_DEFAULTS.get(name, 0) if _capability(device) == (7, 5) else 0
+
+
+def sliced_gemv_sk(device, K: float, mcg: bool, mul1: bool) -> bool:
+    """
+    Whether exl3_mgemm's sliced mode (the attention projection bundle) runs on the split-k GEMV for `device`:
+    sm_75 (QKV_SK), integer 2-8 bpw with a codebook the kernel has (4-8 bpw any, 2-3 bpw mcg or mul1), and the
+    split-k GEMV not switched off (EXL3_GEMV=0, EXL3_GEMV_SK=0). The extension takes the call on the same terms
+    (exl3_mgemv_sk_try_launch), up to 16 rows
+    """
+    if not turing_flag("QKV_SK", device):
+        return False
+    if os.environ.get("EXL3_GEMV") == "0" or os.environ.get("EXL3_GEMV_SK") == "0":
+        return False
+    return K == int(K) and 2 <= K <= 8 and K != 7 and (K >= 4 or mcg or mul1)

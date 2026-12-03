@@ -58,9 +58,39 @@ __device__ __forceinline__ void exl3_gemv_sk_mma_wa(uint32_t& d0, uint32_t& d1, 
     );
 }
 
-template <int bits, bool c_fp32, int cb, int MMODE, int WNT, int PF, bool TRANS>
-__global__ __launch_bounds__(EXL3_GEMV_SK_THREADS_M(MMODE, WNT))
-void exl3_gemv_sk_kernel(EXL3_GEMM_ARGS)
+// Body of both forms: one matrix (exl3_gemv_sk_kernel, exl3_gemm's arguments) or, SLICED, the column slices of
+// several matrices in one range of work (exl3_mgemv_sk_kernel, exl3_mgemm's sliced mode: the attention projection
+// bundles). Sliced: slice j is size_n_list[j] columns of source had_src_list[j], whose trellis, output scales and
+// output start at the slice (B_list[j], svh_list[j], C_list[j]) with the source's full width n_stride_list[j] as
+// their row stride; suh_list and the A_had slabs are per source, and with several inputs (bszm_in > 1)
+// had_src_list goes on past the slices with each source's input. Slice widths are multiples of 128
+#define EXL3_GEMV_SK_MAX_SLICES 32
+
+template <int bits, bool c_fp32, int cb, int MMODE, int WNT, int PF, bool TRANS, bool SLICED>
+__device__ __forceinline__
+void exl3_gemv_sk_body
+(
+    const half* __restrict__ A,
+    const uint16_t* __restrict__ B,
+    void* __restrict__ C,
+    const int size_m,
+    const int size_k,
+    const int size_n,
+    float* __restrict__ ws,
+    const half* __restrict__ suh,
+    half* __restrict__ A_had,
+    const half* __restrict__ svh,
+    const uint16_t** __restrict__ B_list,
+    const half** __restrict__ suh_list,
+    const half** __restrict__ svh_list,
+    const int bszm_in,
+    const int num_slices,
+    const int* __restrict__ size_n_list,
+    void** __restrict__ C_list,
+    const int* __restrict__ n_stride_list,
+    const int* __restrict__ had_src_list,
+    const int num_src
+)
 {
     // Dispatched on sm_75 only (exl3_gemv_try_launch); other targets carry no code for it
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 750)
@@ -84,16 +114,56 @@ void exl3_gemv_sk_kernel(EXL3_GEMM_ARGS)
     static_assert(!TWO_PER_LOAD || WNT % 2 == 0, "two tiles per warp load needs an even tile count per warp");
 
     auto grid = cooperative_groups::this_grid();
-    float* __restrict__ ws = (float*) locks;
 
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     const int num_warps = gridDim.x * SK_WARPS;
     const int gw = blockIdx.x * SK_WARPS + warp;
 
-    const int ntiles = size_n / 16;
+    // Slice table (SLICED): first group of every slice, then per slice the trellis, output, output scales, row
+    // stride and source. Groups are numbered over the slices in order
+    [[maybe_unused]] __shared__ int sl_g0[SLICED ? EXL3_GEMV_SK_MAX_SLICES + 1 : 1];
+    [[maybe_unused]] __shared__ const uint32_t* sl_b[SLICED ? EXL3_GEMV_SK_MAX_SLICES : 1];
+    [[maybe_unused]] __shared__ void* sl_c[SLICED ? EXL3_GEMV_SK_MAX_SLICES : 1];
+    [[maybe_unused]] __shared__ const half* sl_svh[SLICED ? EXL3_GEMV_SK_MAX_SLICES : 1];
+    [[maybe_unused]] __shared__ int sl_stride[SLICED ? EXL3_GEMV_SK_MAX_SLICES : 1];
+    [[maybe_unused]] __shared__ int sl_src[SLICED ? EXL3_GEMV_SK_MAX_SLICES : 1];
+    int n_groups = size_n / COLS;
+    if constexpr (SLICED)
+    {
+        if (warp == 0)
+        {
+            int w = 0;
+            if (lane < num_slices)
+            {
+                w = size_n_list[lane] / COLS;
+                sl_b[lane] = (const uint32_t*) B_list[lane];
+                sl_c[lane] = C_list[lane];
+                sl_svh[lane] = svh_list[lane];
+                sl_stride[lane] = n_stride_list[lane];
+                sl_src[lane] = had_src_list[lane];
+            }
+            #pragma unroll
+            for (int o = 1; o < 32; o *= 2)
+            {
+                const int v = __shfl_up_sync(0xffffffffu, w, o);
+                if (lane >= o) w += v;
+            }
+            if (lane < num_slices) sl_g0[lane + 1] = w;
+            if (lane == 0) sl_g0[0] = 0;
+        }
+        __syncthreads();
+        n_groups = sl_g0[num_slices];
+    }
+    auto slice_of = [&] (int g) -> int
+    {
+        int j = 0;
+        while (g >= sl_g0[j + 1]) ++j;
+        return j;
+    };
+
     const int kslices = size_k / 16;
-    const int total = (size_n / COLS) * kslices;
+    const int total = n_groups * kslices;
     // Block and warp ranges are multiples of PF slices, so with group boundaries at multiples of 8 slices every
     // segment is a whole number of ring cycles
     const int span_w = CEIL_DIVIDE(CEIL_DIVIDE(total, num_warps), PF) * PF;
@@ -101,7 +171,8 @@ void exl3_gemv_sk_kernel(EXL3_GEMM_ARGS)
     const int max_gpb = CEIL_DIVIDE(span_b, kslices) + 1;                    // groups a block range can touch
 
     const uint32_t* B32 = (const uint32_t*) B;
-    const size_t slice_stride = (size_t) ntiles * TWORDS;
+    size_t slice_stride = (size_t) (size_n / 16) * TWORDS;
+    const half2* A2 = (const half2*) A_had;
 
     // Segment geometry and B prefetch ring
     int s = min(total, gw * span_w);
@@ -114,7 +185,15 @@ void exl3_gemv_sk_kernel(EXL3_GEMM_ARGS)
         ks0 = s - group * kslices;
         myn = min(e, (group + 1) * kslices) - s;
         s += myn;
-        bp = B32 + (size_t) ks0 * slice_stride + group * WNT * TWORDS + lane;
+        if constexpr (SLICED)
+        {
+            const int j = slice_of(group);
+            slice_stride = (size_t) (sl_stride[j] / 16) * TWORDS;
+            bp = sl_b[j] + (size_t) ks0 * slice_stride + (group - sl_g0[j]) * WNT * TWORDS + lane;
+            A2 = (const half2*) (A_had + (size_t) sl_src[j] * size_m * size_k);
+        }
+        else
+            bp = B32 + (size_t) ks0 * slice_stride + group * WNT * TWORDS + lane;
     };
     auto ld_b = [&] (int i, int l) -> uint32_t
     {
@@ -138,22 +217,39 @@ void exl3_gemv_sk_kernel(EXL3_GEMM_ARGS)
                 pf[d][l] = ld_b(d, l);
     };
 
-    // Input scales and Hadamard transform, same as exl3_gemm_kernel
+    // Input scales and Hadamard transform, same as exl3_gemm_kernel / exl3_mgemm_kernel (sliced: once per source)
     {
-        int total_warps = size_m * size_k / 128;
-        for (int w = gw; w < total_warps; w += num_warps)
-            had_hf_r_128_inner<true, false>
-            (
-                A + w * 128,
-                A_had + w * 128,
-                suh + (w * 128) % size_k,
-                0.088388347648f  // 1/sqrt(128)
-            );
+        const int total_warps = size_m * size_k / 128;
+        if constexpr (SLICED)
+        {
+            for (int w = gw; w < num_src * total_warps; w += num_warps)
+            {
+                const int src = w / total_warps;
+                const int ww = w - src * total_warps;
+                const half* A_src = bszm_in > 1 ? A + (size_t) had_src_list[num_slices + src] * size_m * size_k : A;
+                had_hf_r_128_inner<true, false>
+                (
+                    A_src + ww * 128,
+                    A_had + (size_t) src * size_m * size_k + ww * 128,
+                    suh_list[src] + (ww * 128) % size_k,
+                    0.088388347648f  // 1/sqrt(128)
+                );
+            }
+        }
+        else
+        {
+            for (int w = gw; w < total_warps; w += num_warps)
+                had_hf_r_128_inner<true, false>
+                (
+                    A + w * 128,
+                    A_had + w * 128,
+                    suh + (w * 128) % size_k,
+                    0.088388347648f  // 1/sqrt(128)
+                );
+        }
         grid.sync();
-        A = A_had;
     }
 
-    const half2* A2 = (const half2*) A;
     const half2 hzero = __half2half2(__ushort_as_half(0));
 
     const int r0 = lane >> 2;
@@ -418,7 +514,7 @@ void exl3_gemv_sk_kernel(EXL3_GEMM_ARGS)
 
     // Output: each column's block partials in block order, then the output scales and Hadamard transform in
     // registers, same operations as had_ff_r_128_inner / had_hf_r_128_inner (lane holds columns 4 * lane .. + 3)
-    const int chunks_row = size_n / 128;
+    const int chunks_row = n_groups * COLS / 128;
     for (int w = gw; w < rows_out * chunks_row; w += num_warps)
     {
         const int r = w / chunks_row;
@@ -428,7 +524,19 @@ void exl3_gemv_sk_kernel(EXL3_GEMM_ARGS)
         const int c = col - g * COLS;
         const int b_lo = g * kslices / span_b;
         const int nb = ((g + 1) * kslices - 1) / span_b - b_lo + 1;
-        const half4 sc = ((const half4*) (svh + c0))[lane];
+        // Where the 128 columns go: their slice's output row and scales (a slice is a whole number of 128 columns)
+        const half* svh_c = svh + c0;
+        size_t c_off = (size_t) r * size_n + c0;
+        void* C_ = C;
+        if constexpr (SLICED)
+        {
+            const int j = slice_of(c0 / COLS);
+            const int lc0 = c0 - sl_g0[j] * COLS;
+            svh_c = sl_svh[j] + lc0;
+            c_off = (size_t) r * sl_stride[j] + lc0;
+            C_ = sl_c[j];
+        }
+        const half4 sc = ((const half4*) svh_c)[lane];
         auto part = [&] (int u) -> float4
         {
             const int b = b_lo + u;
@@ -451,7 +559,7 @@ void exl3_gemv_sk_kernel(EXL3_GEMM_ARGS)
             shuffle_had_f2x32(v.z, v.w, lane);
             v.x *= r_scale; v.y *= r_scale; v.z *= r_scale; v.w *= r_scale;
             v.x *= __low2float(sc.x); v.y *= __high2float(sc.x); v.z *= __low2float(sc.y); v.w *= __high2float(sc.y);
-            ((float4*) C)[((size_t) r * size_n + c0) / 4 + lane] = v;
+            ((float4*) C_)[c_off / 4 + lane] = v;
         }
         else
         {
@@ -464,8 +572,32 @@ void exl3_gemv_sk_kernel(EXL3_GEMM_ARGS)
             half4 o;
             o.x = __hmul2(__floats2half2_rn(h0 * r_scale, h1 * r_scale), sc.x);
             o.y = __hmul2(__floats2half2_rn(h2 * r_scale, h3 * r_scale), sc.y);
-            ((half4*) C)[((size_t) r * size_n + c0) / 4 + lane] = o;
+            ((half4*) C_)[c_off / 4 + lane] = o;
         }
     }
 #endif
+}
+
+template <int bits, bool c_fp32, int cb, int MMODE, int WNT, int PF, bool TRANS>
+__global__ __launch_bounds__(EXL3_GEMV_SK_THREADS_M(MMODE, WNT))
+void exl3_gemv_sk_kernel(EXL3_GEMM_ARGS)
+{
+    exl3_gemv_sk_body<bits, c_fp32, cb, MMODE, WNT, PF, TRANS, false>
+    (
+        A, B, C, size_m, size_k, size_n, (float*) locks, suh, A_had, svh,
+        nullptr, nullptr, nullptr, 1, 1, nullptr, nullptr, nullptr, nullptr, 1
+    );
+}
+
+// Sliced exl3_mgemm (see exl3_gemv_sk_body): size_n is unused (the slice widths are on the device), bszm_out is
+// the slice count, num_had_src the source count; no indices, weights or range filtering
+template <int bits, bool c_fp32, int cb, int MMODE, int WNT, int PF, bool TRANS>
+__global__ __launch_bounds__(EXL3_GEMV_SK_THREADS_M(MMODE, WNT))
+void exl3_mgemv_sk_kernel(EXL3_MGEMM_ARGS)
+{
+    exl3_gemv_sk_body<bits, c_fp32, cb, MMODE, WNT, PF, TRANS, true>
+    (
+        A, nullptr, C, size_m, size_k, size_n, (float*) locks, nullptr, A_had, nullptr,
+        B_list, suh_list, svh_list, bszm_in, bszm_out, size_n_list, C_list, n_stride_list, had_src_list, num_had_src
+    );
 }

@@ -50,13 +50,7 @@ static void exl3_gemv_graph_prewarm(int device);
 // the cooperative GEMM); 1 (default) routes shape-aware per
 // exl3_gemv_rdna_pays(); 2 takes every eligible call regardless of the
 // shape envelope -- the CUDA path's mode-2 semantics. Re-read on every call so
-// one process can toggle it.
-static int exl3_gemv_env_mode()
-{
-    const char* env = std::getenv("EXL3_GEMV");
-    if (!env) return 1;
-    return atoi(env);
-}
+// one process can toggle it (exl3_gemv_env_mode, exl3_gemv.cuh).
 
 // EXL3_GEMV_SPLITK = 0 pins the single-warp kernel for every shape -- the A/B
 // switch for the in-block split-K form. Re-read per call, like EXL3_GEMV.

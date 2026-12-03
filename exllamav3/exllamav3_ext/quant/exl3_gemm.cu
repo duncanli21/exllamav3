@@ -800,6 +800,23 @@ int exl3_mgemm_gr
         }
     };
 
+#if !defined(USE_ROCM)
+    // sm_75: sliced mode (the attention projection bundles) through the split-k GEMV, every slice of every source
+    // in one balanced range of work. size_n is the widest slice here (the widths are on the device), which bounds
+    // the total width the workspace has to hold
+    if (had_src_list && force_shape_idx <= 0 && force_num_sms <= 0 && cc == CC_OLD)
+    {
+        void* sk_kernel = nullptr;
+        if (exl3_mgemv_sk_try_launch(kernelArgs, size_m, size_k, size_n * bszm_out, bszm_out, K, half_k, cb, c_fp32,
+                                     device, stream, &sk_kernel))
+        {
+            add_graph_args(sk_kernel);
+            cuda_check(cudaPeekAtLastError());
+            return 92;
+        }
+    }
+#endif
+
     bool autotune = force_shape_idx <= 0 && force_num_sms <= 0;
     if (autotune)
     {

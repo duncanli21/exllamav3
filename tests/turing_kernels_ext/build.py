@@ -6,6 +6,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EXT = os.path.join(HERE, "../../exllamav3/exllamav3_ext")
 MODULES = {
     "tk_attn_res": ["bind_attn_res.cpp", f"{EXT}/attn_res.cu"],
+    "tk_mgemv_sk": ["bind_mgemv_sk.cu", f"{EXT}/quant/exl3_mgemv_sk.cu", f"{EXT}/quant/exl3_devctx.cu"],
 }
 
 def build(name):
