@@ -30,7 +30,8 @@ How a segment is replayed:
   current when the first graph was built, and a capture on that stream records nothing of another device's work.
 
 Segments: consecutive modules on one CUDA device among TransformerBlock (MoE not CPU-offloaded), AttnResidual,
-ExpandBlockStates, RMSNorm and the output Linear; at most EXL3_STEP_GRAPH_MAX_ROWS (default 16) rows. A capture
+ExpandBlockStates, RMSNorm, the output Linear and the DFlash2 drafter's blocks; at most EXL3_STEP_GRAPH_MAX_ROWS
+(default 16) rows. A capture
 that fails (a host sync or a pageable upload inside the segment) marks that key eager for good.
 """
 from __future__ import annotations
@@ -129,7 +130,8 @@ def _capturable(module) -> bool:
         return not (mlp is not None and (getattr(mlp, "cpu_offload", False) or getattr(mlp, "cpu_split_first", None) is not None))
     if name == "Linear":
         return bool(module.caps.get("logits_output"))
-    return name in ("AttnResidual", "ExpandBlockStates", "RMSNorm")
+    # (DFlash2Block: the DFlash2 drafter's layers; DFlash2Selector is an identity in the module walk)
+    return name in ("AttnResidual", "ExpandBlockStates", "RMSNorm", "DFlash2Block", "DFlash2Selector")
 
 
 def segments(model, a: int, b: int) -> list[tuple[int, int, bool]]:
