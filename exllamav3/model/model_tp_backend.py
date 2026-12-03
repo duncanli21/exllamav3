@@ -14,7 +14,7 @@ from .model_tp_cuda import (
 )
 from ..ext import exllamav3_ext as ext
 from multiprocessing import shared_memory
-from ..util import log_tp
+from ..util import log_tp, step_graph
 
 GLOBALS_SIZE = 128*1024
 SHBUF_SIZE = 16 * 1024 ** 2
@@ -24,6 +24,52 @@ SHBUF_SIZE_R = 17 * 8 * 256 * 1024
 SHBUF_SIZE_S = 16 * 1024
 SHBUF_SIZE_LL = 16 * 1024
 # MAX_CPU_REDUCE = SHBUF_SIZE_R // 17 // 256 * 256
+
+# The CPU-reduce job queue in the G region (struct PGContext, exllamav3_ext/parallel/context.cuh): the master
+# rank pushes one job per all-reduce (push_reduce_job in all_reduce_cpu.cu) and the CPU helper process pops them in
+# order. Step graphs (util/step_graph.py) replay the reduce kernels without the extension call, so the master
+# pushes the jobs of a replayed segment itself, through these views. Offsets follow the struct layout: 64-byte
+# aligned head and tail counters, ReduceJob {size_t data_size; uint32 device_mask; uint32 wire_dtype} records.
+# Checked at run time against the jobs the extension pushes (TPBackendNative._check_job)
+_Q_HEAD = 704
+_Q_TAIL = 768
+_Q_JOBS = 11136
+_Q_LEN = 2048       # MAX_REDUCE_JOBS
+_JOB_DTYPE = np.dtype([("size", "<u8"), ("mask", "<u4"), ("wire", "<u4")])
+_WIRE_BF16 = 0
+_WIRE_FP16 = 1
+# Eager all-reduces of the master compared with the extension's own pushes before any capture may push for it
+_JOB_CHECKS = 8
+# Resolved as the extension does (pg_all_reduce_cpu): fp16 payloads go over an fp16 wire if the CPU has F16C
+_no_fp16_wire = os.environ.get("EXL3_TP_NO_FP16_WIRE", "0") != "0"
+
+
+def _cpu_has_f16c() -> bool:
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return "f16c" in line.split()
+    except OSError:
+        pass
+    return False
+
+_f16c = _cpu_has_f16c()
+
+
+class _JobBatch:
+    """The CPU-reduce jobs of one captured step graph, pushed before each of its launches"""
+
+    def __init__(self, backend):
+        self.backend = backend
+        self.jobs = []
+        self.arr = None
+
+    def __call__(self):
+        if self.arr is None:
+            self.arr = np.array(self.jobs, dtype = _JOB_DTYPE)
+        self.backend.push_reduce_jobs(self.arr)
+
 
 class TPBackend:
 
@@ -349,6 +395,15 @@ class TPBackendNative:
         self.ptr_r = self.tensor_r.data_ptr()
         self.ptr_s = self.tensor_s.data_ptr()
         self.ptr_ll = self.tensor_ll.data_ptr()
+        # The CPU-reduce job queue (see _Q_HEAD): views into the G region for step-graph replays
+        g = self.tensor_g.numpy()
+        self.q_head = g[_Q_HEAD : _Q_HEAD + 4].view(np.uint32)
+        self.q_tail = g[_Q_TAIL : _Q_TAIL + 4].view(np.uint32)
+        self.q_jobs = g[_Q_JOBS : _Q_JOBS + _Q_LEN * _JOB_DTYPE.itemsize].view(_JOB_DTYPE)
+        self.device_mask = sum(1 << d for d in active_devices)
+        self.jobs_checked = 0
+        self.jobs_ok = True
+        self.capture_batch = None
         # Register the shared regions as pinned, mapped host memory and get the device-side aliases to pass to
         # kernels. On Linux desktop the alias equals the host pointer, but under WDDM (native Windows, and
         # potentially WSL2) the host pointer is not directly usable in kernels and the alias must be used instead.
@@ -457,6 +512,11 @@ class TPBackendNative:
 
 
     def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
+        # Master during a step-graph capture: the kernels are recorded, and the CPU helper's job is pushed before
+        # each launch of the graph instead of now (_capture_job)
+        capture = self.master and step_graph.capturing()
+        check = self.master and not capture and step_graph.tp_enabled and self.jobs_checked < _JOB_CHECKS
+        tail0 = int(self.q_tail[0]) if check else None
         # if tensor.numel() * 2 < MAX_CPU_REDUCE:
         ext.pg_all_reduce_cpu(
             self.ptr_g,
@@ -468,9 +528,13 @@ class TPBackendNative:
             contribution,
             self.dev_r,
             SHBUF_SIZE_R,
-            self.master,
+            self.master and not capture,
             self.abort_flag
         )
+        if capture:
+            self._capture_job(tensor)
+        elif check:
+            self._check_job(tensor, tail0)
         # else:
         #     ext.pg_all_reduce(
         #         self.ptr_g,
@@ -483,6 +547,61 @@ class TPBackendNative:
         #         self.shbuf_size,
         #         self.abort_flag
         #     )
+
+
+    def _reduce_job(self, tensor: torch.Tensor) -> tuple[int, int, int]:
+        """The job pg_all_reduce_cpu queues for this tensor: (wire bytes, device mask, wire format)"""
+        fp16_wire = tensor.dtype == torch.half and not _no_fp16_wire and _f16c
+        return tensor.numel() * 2, self.device_mask, _WIRE_FP16 if fp16_wire else _WIRE_BF16
+
+
+    def _check_job(self, tensor: torch.Tensor, tail0: int):
+        """Compare the job the extension just pushed with _reduce_job, which replays push in its place"""
+        tail = int(self.q_tail[0])
+        if not tensor.numel():
+            ok = tail == tail0
+        else:
+            got = self.q_jobs[(tail - 1) % _Q_LEN]
+            ok = tail == (tail0 + 1) % _Q_LEN and \
+                (int(got["size"]), int(got["mask"]), int(got["wire"])) == self._reduce_job(tensor)
+        self.jobs_checked += 1
+        if not ok and self.jobs_ok:
+            self.jobs_ok = False
+            print(f" !! TP step graph: the CPU-reduce job queue does not match the extension's layout "
+                  f"(tail {tail0} -> {tail}, job {self.q_jobs[(tail - 1) % _Q_LEN]}, expected "
+                  f"{self._reduce_job(tensor)}); segments with reductions stay eager", flush = True)
+
+
+    def _capture_job(self, tensor: torch.Tensor):
+        if not (self.jobs_ok and self.jobs_checked):
+            raise RuntimeError("TP step graph: CPU-reduce job queue layout not verified yet")
+        if not tensor.numel():
+            return
+        cid = step_graph.capture_id()
+        if self.capture_batch is None or self.capture_batch[0] != cid:
+            batch = _JobBatch(self)
+            self.capture_batch = (cid, batch)
+            step_graph.on_replay(batch)
+        self.capture_batch[1].jobs.append(self._reduce_job(tensor))
+
+
+    def push_reduce_jobs(self, jobs: np.ndarray):
+        """Queue CPU-reduce jobs as push_reduce_job does, for reduce kernels replayed from a step graph. Single
+        producer (this rank's host thread); the record stores land before the tail store (x86 store order, and
+        the native backend requires x86 for its AVX reduce)"""
+        n = len(jobs)
+        tail = int(self.q_tail[0])
+        head = int(self.q_head[0])
+        if (tail - head) % _Q_LEN + n >= _Q_LEN:
+            raise RuntimeError("push_reduce_jobs: CPU reduce job queue is full")
+        end = tail + n
+        if end <= _Q_LEN:
+            self.q_jobs[tail : end] = jobs
+        else:
+            k = _Q_LEN - tail
+            self.q_jobs[tail:] = jobs[:k]
+            self.q_jobs[: end - _Q_LEN] = jobs[k:]
+        self.q_tail[0] = end % _Q_LEN
 
 
     def gather(

@@ -33,6 +33,22 @@ parameter update until the exec is destroyed (an open HIP runtime issue); a spec
 server holds hundreds of execs, so disabling graphs there also frees over a gigabyte of VRAM.
 Set `EXL3_GRAPHS=1` on ROCm to test the graph path.
 
+### `EXL3_STEP_GRAPH` (default: `0`), `EXL3_TP_STEP_GRAPH` (default: `0`)
+
+Experimental whole-step CUDA graphs for decode-sized forwards (up to `EXL3_STEP_GRAPH_MAX_ROWS`, default
+16, rows), `exllamav3/util/step_graph.py`: each run of graph-safe modules on one device is captured once
+per input signature, after `EXL3_STEP_GRAPH_WARMUP` (default 2) eager runs that record its per-step
+inputs, and replayed, so a decode step costs a few input copies and one graph launch per device instead
+of the per-module Python walk. `EXL3_STEP_GRAPH=1` covers layer-split forwards (targets and drafters
+alike), `EXL3_TP_STEP_GRAPH=1` each rank's walk of a tensor-parallel forward on the native backend: the
+collective kernels capture as they are, and the output rank queues the CPU helper's reduce jobs for a
+replayed graph from Python. Either sets `EXL3_GRAPHS=0` for the process and its TP workers (a graph
+cannot be launched inside a capture), so steps that stay eager lose the per-module graphs. At most
+`EXL3_STEP_GRAPH_MAX` (default 8) signatures per segment are kept. `EXL3_STEP_GRAPH_VERBOSE=1` logs
+captures, failed captures and what makes each new signature differ from the last.
+`EXL3_TP_STREAM_HASH_SKIP=n` starts `EXL3_TP_STREAM_HASH`'s digests after n passes, so they cover
+replayed steps (one digest per graphed segment, of its last module's output).
+
 ### `EXL3_BC_ATTN` (default: `1`)
 
 Graph-captured C++ decode attention. For decode steps (bsz ≤ 8, q_len ≤ 16) the whole attention

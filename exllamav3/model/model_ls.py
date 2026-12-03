@@ -489,7 +489,7 @@ class Model_LSMixin(ABC):
                 x = module.forward(x, params)
             return x
 
-        if step_graph.enabled:
+        if step_graph.ls_enabled:
             return step_graph.run(self, x, params, a, b, self.run_range)
         return self.run_range(x, params, a, b)
 

@@ -10,10 +10,11 @@ from ..ext import exllamav3_ext as ext
 from functools import lru_cache
 from .model_tp_backend import TPBackendNCCL, TPBackendNative, TPBackendNull
 from ..tokenizer.mm_embedding import recv_embeddings
-from ..util import log_tp, set_t0
+from ..util import log_tp, set_t0, step_graph
 
 _no_fwd_barrier = os.environ.get("EXL3_TP_NO_FWD_BARRIER", "1") != "0"
 _stream_hash_passes = int(os.environ.get("EXL3_TP_STREAM_HASH", "0") or "0")
+_stream_hash_skip = int(os.environ.get("EXL3_TP_STREAM_HASH_SKIP", "0") or "0")
 
 
 from ..util.misc import install_parent_death_signal
@@ -280,10 +281,30 @@ def mp_model_forward(
                 module.prefetch(x, params)
 
     # EXL3_TP_STREAM_HASH: print a digest of the residual stream after every module on every rank
-    # for the first forward passes, to locate where ranks stop agreeing bit for bit (debug)
-    stream_hash = _stream_hash_passes > 0 and not warmup and local_context.get("_hash_passes", 0) < _stream_hash_passes
-    if stream_hash:
-        local_context["_hash_passes"] = local_context.get("_hash_passes", 0) + 1
+    # for the first forward passes, to locate where ranks stop agreeing bit for bit (debug).
+    # EXL3_TP_STREAM_HASH_SKIP: start after that many passes (step graphs replay from the fourth
+    # decode pass of a shape on; a replayed segment prints one digest, of its last module's output)
+    stream_hash = False
+    if _stream_hash_passes > 0 and not warmup:
+        n = local_context.get("_hash_seen", 0)
+        local_context["_hash_seen"] = n + 1
+        stream_hash = _stream_hash_skip <= n < _stream_hash_skip + _stream_hash_passes
+        local_context["_hash_passes"] = n + 1
+
+    # EXL3_TP_STEP_GRAPH: decode-sized steps through whole-step CUDA graphs (util/step_graph.py)
+    if (
+        step_graph.tp_enabled and not prefill and not warmup and single_idx is None and
+        isinstance(backend, TPBackendNative)
+    ):
+        walk = _step_walk(local_context, modules, fwd_modules)
+        def run_range(x_, params_, a, b):
+            return _walk_range(local_context, walk.fwd_modules[a : b], x_, params_, stream_hash)
+        def on_segment(x_, i, j):
+            module, _, idx = walk.fwd_modules[j - 1]
+            _print_stream_hash(local_context, idx, module.key, x_, f" graph {i}..{j}")
+        x = step_graph.run(walk, x, params, 0, len(walk.fwd_modules), run_range, on_segment if stream_hash else None)
+        backend.end_cpu_reduce_jobs()
+        return x
 
     for idx, instance in fwd_modules:
         module = modules[idx]
@@ -296,15 +317,47 @@ def mp_model_forward(
         x = module.prepare_for_device(x, params)
         x = module.forward(x, params)
         if stream_hash and x is not None:
-            import hashlib
-            h = hashlib.sha1(x.detach().contiguous().cpu().numpy().tobytes()).hexdigest()[:12]
-            print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {module.key:<44} {h} {tuple(x.shape)} {x.dtype}", flush = True)
+            _print_stream_hash(local_context, idx, module.key, x)
         if prefill and (idx, instance) == last_kv_module:
             backend.end_cpu_reduce_jobs()
             del params["prefill"]
             return None
 
     backend.end_cpu_reduce_jobs()
+    return x
+
+
+def _print_stream_hash(local_context: dict, idx: int, key: str, x: torch.Tensor, tag: str = ""):
+    import hashlib
+    h = hashlib.sha1(x.detach().contiguous().cpu().numpy().tobytes()).hexdigest()[:12]
+    print(f"stream-hash dev={local_context['device']} pass={local_context['_hash_passes']} {idx:3d} {key:<44} {h} {tuple(x.shape)} {x.dtype}{tag}", flush = True)
+
+
+class _StepWalk:
+    """A rank's forward order as util/step_graph.run walks it, (module, layer instance, module index) per visit;
+    its __dict__ keeps the rank's step graphs"""
+    def __init__(self, modules: list, fwd_modules: list):
+        self.fwd_modules = [(modules[idx], instance, idx) for idx, instance in fwd_modules]
+
+
+def _step_walk(local_context: dict, modules: list, fwd_modules: list) -> _StepWalk:
+    key = (id(local_context.get("fwd_modules")), len(modules))
+    w = local_context.get("step_walk")
+    if w is None or w[0] != key:
+        w = local_context["step_walk"] = (key, _StepWalk(modules, fwd_modules))
+    return w[1]
+
+
+def _walk_range(local_context: dict, mods: list, x: torch.Tensor, params: dict, stream_hash: bool) -> torch.Tensor:
+    """Decode forward over mods eagerly (the step graphs' warmup and capture runs, and steps they decline)"""
+    for module, instance, idx in mods:
+        params["layer_instance"] = instance
+        if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
+            x = x[..., -num:, :].contiguous()
+        x = module.prepare_for_device(x, params)
+        x = module.forward(x, params)
+        if stream_hash and x is not None and not step_graph.capturing():
+            _print_stream_hash(local_context, idx, module.key, x)
     return x
 
 
