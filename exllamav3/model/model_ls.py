@@ -16,6 +16,7 @@ from ..util.memory import (
 )
 from ..util.progress import ProgressBar
 from ..util.tensor import g_tensor_cache
+from ..util import step_graph
 from .config import Config
 from abc import ABC, abstractmethod
 
@@ -488,7 +489,15 @@ class Model_LSMixin(ABC):
                 x = module.forward(x, params)
             return x
 
+        if step_graph.enabled:
+            return step_graph.run(self, x, params, a, b, self.run_range)
+        return self.run_range(x, params, a, b)
+
+
+    def run_range(self, x: torch.Tensor, params: dict, a: int, b: int) -> torch.Tensor:
+        """Run fwd_modules[a:b] of a forward eagerly"""
         from ..modules.transformer import TransformerBlock
+        mods = self.fwd_modules
         for i in range(a, b):
             module, instance, idx = mods[i]
             params["layer_instance"] = instance

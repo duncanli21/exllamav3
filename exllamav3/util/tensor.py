@@ -1,6 +1,7 @@
 from __future__ import annotations
 import torch
 from .device_copy import host_to_device, to_device
+from . import step_graph as _step_graph
 
 class SeqTensor:
 
@@ -123,6 +124,8 @@ def get_for_device(
     break if the tensor is updated after being accessed in this way. Intended for tensors that are read-only for the
     lifetime of the dict, such as RoPE coefficients during a single forward pass.
     """
+    if _step_graph.enabled:
+        _step_graph.note_input(input_dict, key, device)
     if key not in input_dict and default is not no_default:
         return default
 
