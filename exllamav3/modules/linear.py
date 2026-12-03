@@ -388,7 +388,12 @@ class Linear(Module):
                     weight = weight * scale_inv.float().reshape(-1)[0]
                 weight = weight.half()
             if self.frange is not None:
-                if self.frange_dim == 0:
+                n = self.frange[1] - self.frange[0]
+                if self.finterleaved and self.frange_dim == 0:
+                    # Fused gate/up tensor whose rows alternate gate, up, gate, up... (Inkling 2's
+                    # w13_weight): this projection takes every second row from its half of the pair
+                    weight = weight[slice(self.frange[0] // n, None, weight.shape[0] // n)].contiguous()
+                elif self.frange_dim == 0:
                     weight = weight[self.frange[0] : self.frange[1]].contiguous()
                 elif self.frange_dim == 1:
                     weight = weight[:, self.frange[0] : self.frange[1]].contiguous()
