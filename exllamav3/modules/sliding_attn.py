@@ -22,6 +22,7 @@ from ..cache.recurrent import (
 )
 from ..model.model_tp_alloc import TPAllocation, tp_add_layer, tp_layer_key
 from ..util import profile_opt
+from ..util import step_graph
 from ..cache.recurrent import host_copy
 from .short_conv import assign_conv_tails, make_tail_bank, TailLayerState, mp_cache_short_conv_recurrent_rewind
 
@@ -44,6 +45,12 @@ class SWAExportedState:
         self.position = position
         self.window_beg = window_beg
         self.wshift = 0
+
+def _clear_wshift(params: dict):
+    """The window shift bookkeeping of a decode step that did not shift (see _decode_state_prep)"""
+    for rs in params["recurrent_states"]:
+        rs.wshift = 0
+
 
 class SWAState:
 
@@ -1085,6 +1092,7 @@ class SlidingAttention(Module):
         S = self.kv_state_size
         pps = S // PAGE_SIZE
         positions_l = []
+        shifted = False
         for rs in rsg:
             cache_pos = rs.position - rs.window_beg
             if cache_pos + seqlen > S:
@@ -1093,9 +1101,12 @@ class SlidingAttention(Module):
                 v_states[rs.slot, :-shift].copy_(v_states[rs.slot, shift:].clone())
                 rs.wshift = shift
                 cache_pos -= shift
+                shifted = True
             else:
                 rs.wshift = 0
             positions_l.append(cache_pos)
+        if shifted:
+            step_graph.fail_guard(params)
 
         slots = tuple(rs.slot for rs in rsg)
         bt = self.bt_cache.get(slots)
@@ -1105,14 +1116,14 @@ class SlidingAttention(Module):
                 dtype = torch.int32, device = self.device
             )
             self.bt_cache[slots] = bt
-        dev_cache = params.get("dev_cache")
-        if dev_cache is None:
-            dev_cache = params["dev_cache"] = {}
-        key = ("swa_seqlens", self.device, tuple(positions_l))
-        cache_seqlens = dev_cache.get(key)
-        if cache_seqlens is None:
-            cache_seqlens = host_to_device(torch.tensor(positions_l, dtype = torch.int32), self.device)
-            dev_cache[key] = cache_seqlens
+        # (keyed by state size: every layer of a forward computes the same lengths for it)
+        cache_seqlens = step_graph.step_input(
+            params, ("swa_seqlens", self.device, S), self.device,
+            lambda: torch.tensor(positions_l, dtype = torch.int32),
+            make = lambda p: torch.tensor([rs.position - rs.window_beg for rs in p["recurrent_states"]], dtype = torch.int32),
+            guard = lambda p, S = S, n = seqlen: all(rs.position - rs.window_beg + n <= S for rs in p["recurrent_states"]),
+            effect = _clear_wshift,
+        )
         return bt, cache_seqlens
 
 
