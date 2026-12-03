@@ -41,10 +41,12 @@ void attn_res_mix2
 
 // Message gates: out[g] = (1 - tanh(F_g d)) * a + tanh(G_g d) * m_g with d = D_g cat(rms(a), rms(m_g)), for
 // every gate of a site, then the same optional norm as attn_res_mix. Decode-sized steps run the low-rank
-// products per row in the kernels; with more rows they run as matrix products and one kernel per gate blends
-// and norms (the scratch arguments are then unused). forget and gain are passed transposed, (rank, dim). The
-// caller may supply the scratch: dvec (gates, rows, rank) fp32 and, with norm_w, blend (gates, rows, dim)
-// fp32; and the rms factors of a and m as attn_res_mix2 leaves them, (n, rows) fp32 with gate_eps
+// products in kernels that read each weight once for all rows; with more rows they run as matrix products and
+// one kernel per gate blends and norms (the scratch arguments are then unused). forget and gain are passed
+// transposed, (rank, dim); down, forget and gain are all fp32 or all fp16. The caller may supply the scratch:
+// dvec (gates, attn_res_gate_splits(dim), rows, rank) fp32 (partial low-rank vectors) and, with norm_w, blend
+// (gates, rows, dim) fp32; and the rms factors of a and m as attn_res_mix2 leaves them, (n, rows) fp32 with
+// gate_eps
 void attn_res_gate
 (
     const at::Tensor& a,                        // (1 or gates, rows, dim) fp32
@@ -61,6 +63,9 @@ void attn_res_gate
     const c10::optional<at::Tensor>& rms_a = c10::nullopt,
     const c10::optional<at::Tensor>& rms_m = c10::nullopt
 );
+
+// Channel ranges the gates' down projection splits dim into (the partial vectors in the dvec scratch)
+int attn_res_gate_splits(int dim);
 
 // Sublayer output into the residual stack: stack[row, 0] += y, or with push_slot >= 0 the running state
 // moves to that slot first and starts over from y

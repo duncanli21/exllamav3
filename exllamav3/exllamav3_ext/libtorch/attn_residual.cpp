@@ -54,7 +54,7 @@ int64_t BC_AttnResidual::scratch_size(int64_t rows) const
         const int64_t gates = msg_queries.value().size(0);
         const int64_t rank = gate_down.value().size(1);
         const int64_t n_a = queries.value().size(0);
-        const int64_t mix = (n_a + gates * (norm_w ? 2 : 1)) * rows * dim + gates * rows * rank + (n_a + gates) * rows;
+        const int64_t mix = (n_a + gates * (norm_w ? 2 : 1)) * rows * dim + gates * attn_res_gate_splits(dim) * rows * rank + (n_a + gates) * rows;
         n = std::max(n, mix);
     }
     return n;
@@ -91,7 +91,7 @@ void BC_AttnResidual::mix
     auto take = [&](int64_t n, int64_t last) { at::Tensor t = sc.narrow(0, pos, n * rows * last).view({n, rows, last}); pos += n * rows * last; return t; };
     at::Tensor a = take(n_a, dim);
     at::Tensor m = take(gates, dim);
-    at::Tensor dvec = take(gates, rank);
+    at::Tensor dvec = take(gates * attn_res_gate_splits(dim), rank);
     c10::optional<at::Tensor> blend;
     if (norm_w) blend = take(gates, dim);
     at::Tensor rms_a = take(n_a, 1);

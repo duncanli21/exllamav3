@@ -384,6 +384,8 @@ class AttnResidual(Module):
         """The site's ext.BC_AttnResidual, built at first use (see _norm_weights)"""
         if self.bc is None:
             gated = bool(self.gates) and self.gate_w is not None
+            # The gate kernels read fp16 weights where they are exact (half the bytes, the same products)
+            gate_w = (self.gate_w_fp16 or self.gate_w) if gated else (None, None, None)
             conv = self.conv
             self.bc = ext.BC_AttnResidual(
                 dim = self.hidden_size,
@@ -392,9 +394,9 @@ class AttnResidual(Module):
                 queries = self.queries,
                 norm_w = self._norm_weights(),
                 msg_queries = self.msg_queries if gated else None,
-                gate_down = self.gate_w[0] if gated else None,
-                gate_forget = self.gate_w[1] if gated else None,
-                gate_gain = self.gate_w[2] if gated else None,
+                gate_down = gate_w[0],
+                gate_forget = gate_w[1],
+                gate_gain = gate_w[2],
                 mix_eps = self.mix_eps,
                 norm_eps = self.norms[0].rms_norm_eps if self.norms else 0.0,
                 gate_eps = self.gates[0].rms_norm_eps if gated else 0.0,
@@ -455,7 +457,7 @@ class AttnResidual(Module):
                     j = min(i + GATE_KERNEL_ROWS, rows)
                     y_ = torch.empty((m.shape[0], j - i, self.hidden_size), dtype = torch.half, device = x.device)
                     ext.attn_res_gate(
-                        a[:, i : j].contiguous(), m[:, i : j].contiguous(), *self.gate_w, self.norm_w, y_,
+                        a[:, i : j].contiguous(), m[:, i : j].contiguous(), *(self.gate_w_fp16 or self.gate_w), self.norm_w, y_,
                         gate_eps, self.norms[0].rms_norm_eps,
                         rms_a = rms_a[:, i : j].contiguous(), rms_m = rms_m[:, i : j].contiguous(),
                     )
@@ -468,7 +470,7 @@ class AttnResidual(Module):
             else:
                 # (decode rows: the low-rank products per row in the kernels; more rows: as matrix products)
                 ext.attn_res_gate(
-                    a, m, *self.gate_w, self.norm_w, y, gate_eps, self.norms[0].rms_norm_eps,
+                    a, m, *(self.gate_w_fp16 or self.gate_w), self.norm_w, y, gate_eps, self.norms[0].rms_norm_eps,
                     rms_a = rms_a, rms_m = rms_m,
                 )
         return y[0] if y.shape[0] == 1 else tuple(y.unbind(0))

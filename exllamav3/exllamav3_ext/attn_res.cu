@@ -14,6 +14,13 @@
 #define HC_THREADS 128
 #define HC_MAX_DIM 128          // head_clip with bank: clipped vector staged in shared memory
 
+// EXL3_AR_DEC=0 keeps the original mix kernel (one block per output) for A/B; unset/1: the decode forms
+static bool attn_res_dec_enabled()
+{
+    static const bool v = [] { const char* e = std::getenv("EXL3_AR_DEC"); return !(e && *e == '0'); }();
+    return v;
+}
+
 // Sum over the block; sh holds one float per warp
 __device__ __forceinline__ float ar_block_sum(float v, float* sh)
 {
@@ -254,6 +261,222 @@ void attn_res_mix_kernel
     #undef AR_MIXED
 }
 
+// Decode form of the mix: one block per (row, source set) whose threads hold four channels of every source in
+// registers, so that the stack is read once for all the set's queries, every load is in flight at once (a decode
+// step's few blocks are latency-bound) and the mix and its norm run from registers. All the block's sums (every
+// source's sum of squares and its dot product with every query) take one reduction, the mixed rows' sums of
+// squares a second; each value's per-warp sums are added by one warp. MS / MQ bound the sources and queries, so
+// that the common shapes (up to 4 sources, one query) carry no dead work. Same arithmetic as attn_res_mix_kernel up
+// to the order of the fp32 sums. dim % 4 == 0, dim <= 4 * AR_MIX4_MAX_THREADS, 16-byte aligned x and queries,
+// 8-byte aligned fp16 outputs. (The bound keeps every source's channels in registers without spills.)
+#define AR_MIX4_MAX_THREADS 768
+
+template <bool NORM, int MS, int MQ>
+__global__ __launch_bounds__(AR_MIX4_MAX_THREADS)
+void attn_res_mix4_kernel
+(
+    const float* __restrict__ x,            // (rows, slots, dim)
+    const float* __restrict__ q0,           // (n_q0, dim)
+    const float* __restrict__ q1,           // second set: (n_q1, dim)
+    const float* __restrict__ nw,           // NORM: (n_w, dim)
+    void* __restrict__ out0,                // (n_q0, rows, dim): half with NORM, else float
+    void* __restrict__ out1,                // second set: (n_q1, rows, dim), float
+    float* __restrict__ rms0,               // (n_q0, rows) or null
+    float* __restrict__ rms1,               // second set: (n_q1, rows) or null
+    const AttnResMixSrc src0,
+    const AttnResMixSrc src1,
+    const int rows,
+    const int slots,
+    const int dim,
+    const int n_q0,
+    const int n_q1,
+    const int n_w,
+    const float mix_eps,
+    const float norm_eps
+)
+{
+    static_assert(MS <= AR_MAX_SRC && MQ <= AR_MAX_Q, "attn_res_mix4_kernel: source / query bounds");
+    constexpr int VALS = MS * (1 + MQ);     // reduced values: sums of squares, then dot products per query
+    __shared__ float sh[VALS][AR_MIX4_MAX_THREADS / 32];
+    __shared__ float red[VALS];
+    __shared__ float cs[MQ][MS];
+    const int t = threadIdx.x;
+    const int warp = t / 32, lane = t % 32, warps = blockDim.x / 32;
+    const int row = blockIdx.x;
+    const bool second = blockIdx.y > 0;
+    const int n = second ? src1.n : src0.n;
+    const int nq = second ? n_q1 : n_q0;
+    const float* qs = second ? q1 : q0;
+    const int dim4 = dim / 4;
+    const bool on = t < dim4;
+    const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    // Four channels of every source, the queries and (NORM) the norm weights
+    const float4* xr = (const float4*) (x + (size_t) row * slots * dim);
+    float4 xv[MS];
+    #pragma unroll
+    for (int j = 0; j < MS; ++j)
+    {
+        const int slot = second ? src1.slot[j] : src0.slot[j];
+        xv[j] = on && j < n ? xr[(size_t) slot * dim4 + t] : zero4;
+    }
+    float4 qv[MQ];
+    #pragma unroll
+    for (int i = 0; i < MQ; ++i)
+        qv[i] = on && i < nq ? ((const float4*) qs)[(size_t) i * dim4 + t] : zero4;
+    [[maybe_unused]] float4 wv[NORM ? MQ : 1];
+    if constexpr (NORM)
+    {
+        #pragma unroll
+        for (int i = 0; i < MQ; ++i)
+            wv[i] = on && i < nq ? ((const float4*) nw)[(size_t) (i < n_w ? i : n_w - 1) * dim4 + t] : zero4;
+    }
+
+    #define AR_DOT4(a, b) fmaf((a).w, (b).w, fmaf((a).z, (b).z, fmaf((a).y, (b).y, (a).x * (b).x)))
+
+    // Value v: v < MS the sum of squares of source v, else the dot product of source v % MS with query v / MS - 1
+    #pragma unroll
+    for (int j = 0; j < MS; ++j)
+    {
+        if (j < n)
+        {
+            AR_WARP_PUT(AR_DOT4(xv[j], xv[j]), sh[j])
+            #pragma unroll
+            for (int i = 0; i < MQ; ++i)
+                if (i < nq) AR_WARP_PUT(AR_DOT4(xv[j], qv[i]), sh[(1 + i) * MS + j])
+        }
+    }
+    __syncthreads();
+    for (int v = warp; v < VALS; v += warps)
+    {
+        const int j = v % MS, i = v / MS - 1;
+        if (j < n && i < nq)
+        {
+            float a = lane < warps ? sh[v][lane] : 0.0f;
+            #pragma unroll
+            for (int o = 16; o > 0; o /= 2) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0) red[v] = a;
+        }
+    }
+    __syncthreads();
+
+    // Softmax over the normed sources, one thread per query; cs folds each source's rms factor into its weight
+    if (t < nq)
+    {
+        const float sm_scale = rsqrtf((float) dim);
+        float r[MS], c[MS];
+        float top = -INFINITY;
+        #pragma unroll
+        for (int j = 0; j < MS; ++j)
+        {
+            r[j] = j < n ? rsqrtf(red[j] / (float) dim + mix_eps) : 0.0f;
+            c[j] = j < n ? red[(1 + t) * MS + j] * r[j] * sm_scale : -INFINITY;
+            top = fmaxf(top, c[j]);
+        }
+        float sum = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < MS; ++j)
+        {
+            c[j] = j < n ? __expf(c[j] - top) : 0.0f;
+            sum += c[j];
+        }
+        #pragma unroll
+        for (int j = 0; j < MS; ++j)
+            cs[t][j] = j < n ? c[j] / sum * r[j] : 0.0f;
+    }
+    __syncthreads();
+
+    // The mixes and their sums of squares
+    float4 mv[MQ];
+    #pragma unroll
+    for (int i = 0; i < MQ; ++i)
+    {
+        mv[i] = zero4;
+        if (i < nq)
+        {
+            #pragma unroll
+            for (int j = 0; j < MS; ++j)
+            {
+                if (j < n)
+                {
+                    const float c = cs[i][j];
+                    mv[i].x = fmaf(c, xv[j].x, mv[i].x);
+                    mv[i].y = fmaf(c, xv[j].y, mv[i].y);
+                    mv[i].z = fmaf(c, xv[j].z, mv[i].z);
+                    mv[i].w = fmaf(c, xv[j].w, mv[i].w);
+                }
+            }
+        }
+    }
+    float* rms = second ? rms1 : rms0;
+    float f[MQ];
+    if (NORM || rms)
+    {
+        #pragma unroll
+        for (int i = 0; i < MQ; ++i)
+            if (i < nq) AR_WARP_PUT(AR_DOT4(mv[i], mv[i]), sh[i])
+        __syncthreads();
+        if (warp < nq)
+        {
+            float a = lane < warps ? sh[warp][lane] : 0.0f;
+            #pragma unroll
+            for (int o = 16; o > 0; o /= 2) a += __shfl_xor_sync(0xffffffff, a, o);
+            if (lane == 0) red[warp] = rsqrtf(a / (float) dim + norm_eps);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < MQ; ++i) f[i] = i < nq ? red[i] : 0.0f;
+    }
+    #undef AR_DOT4
+
+    #pragma unroll
+    for (int i = 0; i < MQ; ++i)
+    {
+        if (i >= nq) continue;
+        const size_t o4 = ((size_t) i * rows + row) * dim4 + t;
+        if constexpr (NORM)
+        {
+            if (!on) continue;
+            half2 h[2];
+            h[0] = __floats2half2_rn(mv[i].x * f[i] * wv[i].x, mv[i].y * f[i] * wv[i].y);
+            h[1] = __floats2half2_rn(mv[i].z * f[i] * wv[i].z, mv[i].w * f[i] * wv[i].w);
+            ((uint2*) out0)[o4] = *reinterpret_cast<uint2*>(h);
+        }
+        else
+        {
+            if (on) ((float4*) (second ? out1 : out0))[o4] = mv[i];
+            if (rms && t == 0) rms[(size_t) i * rows + row] = f[i];
+        }
+    }
+}
+
+// Whether the decode form takes a mix of this width and these pointers
+static bool attn_res_mix4_ok(int dim, std::initializer_list<const void*> p16, std::initializer_list<const void*> p8)
+{
+    if (dim % 4 || dim / 4 > AR_MIX4_MAX_THREADS) return false;
+    for (const void* p : p16) if (((uintptr_t) p) % 16) return false;
+    for (const void* p : p8) if (((uintptr_t) p) % 8) return false;
+    return true;
+}
+
+// Launch with the smallest source / query bounds that hold both sets
+template <bool NORM>
+static void attn_res_mix4_launch
+(
+    dim3 grid, int dim, int max_src, int max_q, cudaStream_t stream,
+    const float* x, const float* q0, const float* q1, const float* nw, void* out0, void* out1, float* rms0, float* rms1,
+    const AttnResMixSrc& src0, const AttnResMixSrc& src1, int rows, int slots, int n_q0, int n_q1, int n_w,
+    float mix_eps, float norm_eps
+)
+{
+    const int threads = CEIL_DIVIDE(dim / 4, 32) * 32;
+    #define MIX4(MS, MQ) attn_res_mix4_kernel<NORM, MS, MQ><<<grid, threads, 0, stream>>> \
+        (x, q0, q1, nw, out0, out1, rms0, rms1, src0, src1, rows, slots, dim, n_q0, n_q1, n_w, mix_eps, norm_eps)
+    if (max_src <= 4) { if (max_q == 1) MIX4(4, 1); else MIX4(4, AR_MAX_Q); }
+    else              { if (max_q == 1) MIX4(AR_MAX_SRC, 1); else MIX4(AR_MAX_SRC, AR_MAX_Q); }
+    #undef MIX4
+}
+
 static AttnResMixSrc attn_res_mix_src(const std::vector<int>& src_slots, int slots)
 {
     TORCH_CHECK(!src_slots.empty() && src_slots.size() <= AR_MAX_SRC, "attn_res_mix: 1 to 8 source slots");
@@ -315,7 +538,20 @@ void attn_res_mix
         TORCH_CHECK_DTYPE(out, kFloat);
     if (!rows) return;
 
-    #define MIX_ARGS (const float*) x.data_ptr(), (const float*) queries.data_ptr(), nullptr, (const float*) OPTPTR(norm_w), \
+    const float* nw = (const float*) OPTPTR(norm_w);
+    if (attn_res_dec_enabled() &&
+        attn_res_mix4_ok(dim, { x.data_ptr(), queries.data_ptr(), nw, n_w ? nullptr : out.data_ptr() }, { out.data_ptr() }))
+    {
+        #define MIX_ARGS dim3((unsigned) rows, 1), dim, src.n, n_q, stream, (const float*) x.data_ptr(), \
+                         (const float*) queries.data_ptr(), nullptr, nw, (void*) out.data_ptr(), nullptr, nullptr, nullptr, \
+                         src, src, (int) rows, slots, n_q, 0, n_w, mix_eps, norm_eps
+        if (n_w) attn_res_mix4_launch<true>(MIX_ARGS);
+        else     attn_res_mix4_launch<false>(MIX_ARGS);
+        #undef MIX_ARGS
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
+    #define MIX_ARGS (const float*) x.data_ptr(), (const float*) queries.data_ptr(), nullptr, nw, \
                      (void*) out.data_ptr(), nullptr, nullptr, nullptr, src, src, (int) rows, slots, dim, n_q, n_w, \
                      mix_eps, norm_eps
     const dim3 grid((unsigned) rows, n_q);
@@ -365,6 +601,19 @@ void attn_res_mix2
     }
     if (!rows) return;
 
+    if (attn_res_dec_enabled() &&
+        attn_res_mix4_ok(dim, { x.data_ptr(), queries0.data_ptr(), queries1.data_ptr(), out0.data_ptr(), out1.data_ptr() }, {}))
+    {
+        attn_res_mix4_launch<false>
+        (
+            dim3((unsigned) rows, 2), dim, std::max(src0.n, src1.n), std::max(n_q0, n_q1), stream,
+            (const float*) x.data_ptr(), (const float*) queries0.data_ptr(), (const float*) queries1.data_ptr(), nullptr,
+            (void*) out0.data_ptr(), (void*) out1.data_ptr(), (float*) OPTPTR(rms0), (float*) OPTPTR(rms1),
+            src0, src1, (int) rows, slots, n_q0, n_q1, 0, mix_eps, rms_eps
+        );
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
     attn_res_mix_kernel<false><<<dim3((unsigned) rows, n_q0 + n_q1), AR_MIX_THREADS, 0, stream>>>
     (
         (const float*) x.data_ptr(), (const float*) queries0.data_ptr(), (const float*) queries1.data_ptr(), nullptr,
@@ -374,136 +623,231 @@ void attn_res_mix2
     cuda_check(cudaPeekAtLastError());
 }
 
-// Message gates in three kernels, so that a decode step's few rows spread over the device: a row of the down
-// projection per block, a few channels of the blend per block. Every load is coalesced over the lanes of a
-// warp: forget and gain are stored (rank, dim) so that neighbouring lanes read neighbouring channels.
+
+// Message gates in three kernels that read every weight once for all the rows of a step (a few rows per pass, in
+// per-thread accumulators) and spread a decode step over the device: the down projection by (gate, rank rows,
+// channel range) into partial sums, the blend by (gate, channels), then the norm. The weights are fp32 or fp16
+// (the checkpoint's own precision, half the bytes). Every load is coalesced over the lanes of a warp: forget and
+// gain are stored (rank, dim) so that neighbouring lanes read neighbouring channels. Deterministic: every sum runs
+// in a fixed order, so tensor-parallel ranks that gate their own copies of the stack agree to the bit.
 
 #define ARG_THREADS 256
+#define ARG_RB 8                                // rows per pass of the down and blend kernels (RB: 1, 2, 4 or 8)
+#define ARG_DK 16                               // rows of D per down block, two per warp
+#define ARG_DCOLS 256                           // channels of each half of D per down block
+#define ARG_DPAIRS (ARG_DCOLS / 64)             // channel pairs per lane and row of D
 #define ARG_SPLIT 4                             // the blend splits the rank over this many thread groups
 #define ARG_COLS (ARG_THREADS / ARG_SPLIT)      // channels of the blend per block
 
-// d = D cat(rms(a), rms(m)). One block per (row, gate, row of D). The rms factors of a and m come from the
-// mix that made them (attn_res_mix2), or are computed here
+int attn_res_gate_splits(int dim)
+{
+    return CEIL_DIVIDE(dim, ARG_DCOLS);
+}
+
+__device__ __forceinline__ float2 arg_ld2(const float* p) { return *(const float2*) p; }
+__device__ __forceinline__ float2 arg_ld2(const half* p) { return __half22float2(*(const half2*) p); }
+__device__ __forceinline__ float arg_ld(const float* p) { return *p; }
+__device__ __forceinline__ float arg_ld(const half* p) { return __half2float(*p); }
+
+// Partial d = D cat(rms(a) a, rms(m) m) over one range of ARG_DCOLS channels of a and of m. One block per (gate,
+// ARG_DK rows of D, channel range); the rows of a and m, scaled by their rms factors, are staged in shared memory
+// and every warp takes two rows of D, loaded ahead of the staging. dim even
+template <typename TW, int RB>
 __global__ __launch_bounds__(ARG_THREADS)
 void attn_res_gate_down_kernel
 (
     const float* __restrict__ a,            // (n_a, rows, dim)
     const float* __restrict__ m,            // (gates, rows, dim)
-    const float* __restrict__ down,         // (gates, rank, 2 * dim)
-    const float* __restrict__ rms_a,        // (n_a, rows) or null
-    const float* __restrict__ rms_m,        // (gates, rows) or null
-    float* __restrict__ dvec,               // (gates, rows, rank)
-    const int rows,
-    const int dim,
-    const int rank,
-    const int n_a,
-    const float gate_eps
-)
-{
-    __shared__ float sh[4][ARG_THREADS / 32];
-    const int t = threadIdx.x;
-    const int warp = t / 32, lane = t % 32, warps = ARG_THREADS / 32;
-    const int row = blockIdx.x;
-    const int g = blockIdx.y;
-    const int k = blockIdx.z;
-    const int ga = g < n_a ? g : n_a - 1;
-    const float* ar = a + ((size_t) ga * rows + row) * dim;
-    const float* mr = m + ((size_t) g * rows + row) * dim;
-    const float* dk = down + ((size_t) g * rank + k) * 2 * dim;
-    const bool own_rms = rms_a == nullptr;
-
-    // Dot products with both halves of the row, and the sums of squares where the factors are not given
-    float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for (int d = t; d < dim; d += ARG_THREADS)
-    {
-        const float av = ar[d], mv = mr[d];
-        v[0] = fmaf(dk[d], av, v[0]);
-        v[1] = fmaf(dk[dim + d], mv, v[1]);
-        if (own_rms)
-        {
-            v[2] = fmaf(av, av, v[2]);
-            v[3] = fmaf(mv, mv, v[3]);
-        }
-    }
-    const int nv = own_rms ? 4 : 2;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        if (i < nv) AR_WARP_PUT(v[i], sh[i])
-    __syncthreads();
-    if (warp != 0) return;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-    {
-        if (i < nv)
-        {
-            v[i] = lane < warps ? sh[i][lane] : 0.0f;
-            #pragma unroll
-            for (int o = 16; o > 0; o /= 2) v[i] += __shfl_xor_sync(0xffffffff, v[i], o);
-        }
-    }
-    if (lane != 0) return;
-    const float ra = own_rms ? rsqrtf(v[2] / (float) dim + gate_eps) : rms_a[(size_t) ga * rows + row];
-    const float rm = own_rms ? rsqrtf(v[3] / (float) dim + gate_eps) : rms_m[(size_t) g * rows + row];
-    dvec[((size_t) g * rows + row) * rank + k] = v[0] * ra + v[1] * rm;
-}
-
-// out = (1 - tanh(F d)) * a + tanh(G d) * m. One block per (row, gate, ARG_COLS channels): each channel's
-// products are split over ARG_SPLIT threads, by ranges of the rank
-__global__ __launch_bounds__(ARG_THREADS)
-void attn_res_gate_blend_kernel
-(
-    const float* __restrict__ a,            // (n_a, rows, dim)
-    const float* __restrict__ m,            // (gates, rows, dim)
-    const float* __restrict__ dvec,         // (gates, rows, rank)
-    const float* __restrict__ forget,       // (gates, rank, dim)
-    const float* __restrict__ gain,         // (gates, rank, dim)
-    float* __restrict__ out,                // (gates, rows, dim)
+    const TW* __restrict__ down,            // (gates, rank, 2 * dim)
+    const float* __restrict__ rms_a,        // (n_a, rows)
+    const float* __restrict__ rms_m,        // (gates, rows)
+    float* __restrict__ dpart,              // (gates, splits, rows, rank)
     const int rows,
     const int dim,
     const int rank,
     const int n_a
 )
 {
-    __shared__ float part[2][ARG_SPLIT][ARG_COLS];
-    extern __shared__ float dv[];           // [rank]
+    __shared__ __align__(16) float sx[2][RB][ARG_DCOLS];
     const int t = threadIdx.x;
-    const int col = t % ARG_COLS, range = t / ARG_COLS;
-    const int row = blockIdx.x;
-    const int g = blockIdx.y;
-    const int d = blockIdx.z * ARG_COLS + col;
+    const int warp = t / 32, lane = t % 32;
+    const int g = blockIdx.x;
+    const int s = blockIdx.z, splits = gridDim.z;
+    const int c0 = s * ARG_DCOLS;
+    const int nc = min(ARG_DCOLS, dim - c0);
+    const int ga = g < n_a ? g : n_a - 1;
 
-    const float* dr = dvec + ((size_t) g * rows + row) * rank;
-    for (int j = t; j < rank; j += ARG_THREADS) dv[j] = dr[j];
-    __syncthreads();
-
-    const int per = CEIL_DIVIDE(rank, ARG_SPLIT);
-    const int j0 = range * per;
-    const int j1 = j0 + per < rank ? j0 + per : rank;
-    float f = 0.0f, gn = 0.0f;
-    if (d < dim)
+    // Two rows of D per warp, both halves, ahead of the staging
+    float2 wa[2][ARG_DPAIRS], wm[2][ARG_DPAIRS];
+    int ks[2];
+    #pragma unroll
+    for (int kk = 0; kk < 2; ++kk)
     {
-        const float* fg = forget + (size_t) g * rank * dim + d;
-        const float* gg = gain + (size_t) g * rank * dim + d;
-        #pragma unroll 4
-        for (int j = j0; j < j1; ++j)
+        ks[kk] = blockIdx.y * ARG_DK + warp * 2 + kk;
+        const TW* dk = down + ((size_t) g * rank + min(ks[kk], rank - 1)) * 2 * dim + c0;
+        #pragma unroll
+        for (int p = 0; p < ARG_DPAIRS; ++p)
         {
-            f = fmaf(fg[(size_t) j * dim], dv[j], f);
-            gn = fmaf(gg[(size_t) j * dim], dv[j], gn);
+            const int c = p * 64 + lane * 2;
+            const bool ok = ks[kk] < rank && c < nc;
+            wa[kk][p] = ok ? arg_ld2(dk + c) : make_float2(0.0f, 0.0f);
+            wm[kk][p] = ok ? arg_ld2(dk + dim + c) : make_float2(0.0f, 0.0f);
         }
     }
-    part[0][range][col] = f;
-    part[1][range][col] = gn;
-    __syncthreads();
-    if (range != 0 || d >= dim) return;
-    #pragma unroll
-    for (int i = 1; i < ARG_SPLIT; ++i)
+
+    for (int r0 = 0; r0 < rows; r0 += RB)
     {
-        f += part[0][i][col];
-        gn += part[1][i][col];
+        const int nr = min(RB, rows - r0);
+        __syncthreads();
+        #pragma unroll
+        for (int u = 0; u < RB * ARG_DCOLS / ARG_THREADS; ++u)
+        {
+            const int i = u * ARG_THREADS + t;
+            const int r = i / ARG_DCOLS, c = i % ARG_DCOLS;
+            float va = 0.0f, vm = 0.0f;
+            if (r < nr && c < nc)
+            {
+                const int row = r0 + r;
+                va = a[((size_t) ga * rows + row) * dim + c0 + c] * rms_a[(size_t) ga * rows + row];
+                vm = m[((size_t) g * rows + row) * dim + c0 + c] * rms_m[(size_t) g * rows + row];
+            }
+            sx[0][r][c] = va;
+            sx[1][r][c] = vm;
+        }
+        __syncthreads();
+
+        float acc[2][RB];
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk)
+        {
+            #pragma unroll
+            for (int r = 0; r < RB; ++r)
+            {
+                float v = 0.0f;
+                #pragma unroll
+                for (int p = 0; p < ARG_DPAIRS; ++p)
+                {
+                    const int c = p * 64 + lane * 2;
+                    const float2 xa = *(const float2*) &sx[0][r][c];
+                    const float2 xm = *(const float2*) &sx[1][r][c];
+                    v = fmaf(wa[kk][p].x, xa.x, v);
+                    v = fmaf(wa[kk][p].y, xa.y, v);
+                    v = fmaf(wm[kk][p].x, xm.x, v);
+                    v = fmaf(wm[kk][p].y, xm.y, v);
+                }
+                acc[kk][r] = v;
+            }
+        }
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk)
+        {
+            #pragma unroll
+            for (int r = 0; r < RB; ++r)
+            {
+                float v = acc[kk][r];
+                #pragma unroll
+                for (int o = 16; o > 0; o /= 2) v += __shfl_xor_sync(0xffffffff, v, o);
+                if (lane == 0 && r < nr && ks[kk] < rank)
+                    dpart[(((size_t) g * splits + s) * rows + r0 + r) * rank + ks[kk]] = v;
+            }
+        }
     }
-    const size_t ia = ((size_t) (g < n_a ? g : n_a - 1) * rows + row) * dim + d;
-    const size_t im = ((size_t) g * rows + row) * dim + d;
-    out[im] = (1.0f - tanhf(f)) * a[ia] + tanhf(gn) * m[im];
+}
+
+// out = (1 - tanh(F d)) * a + tanh(G d) * m, d the sum of the down kernel's partials. One block per (gate,
+// ARG_COLS channels); each channel's products are split over ARG_SPLIT threads, by ranges of the rank
+template <typename TW, int RB>
+__global__ __launch_bounds__(ARG_THREADS)
+void attn_res_gate_blend_kernel
+(
+    const float* __restrict__ a,            // (n_a, rows, dim)
+    const float* __restrict__ m,            // (gates, rows, dim)
+    const float* __restrict__ dpart,        // (gates, splits, rows, rank)
+    const TW* __restrict__ forget,          // (gates, rank, dim)
+    const TW* __restrict__ gain,            // (gates, rank, dim)
+    float* __restrict__ out,                // (gates, rows, dim)
+    const int rows,
+    const int dim,
+    const int rank,
+    const int n_a,
+    const int splits
+)
+{
+    __shared__ float part[2][ARG_SPLIT][RB][ARG_COLS];
+    extern __shared__ float dv[];           // [RB][rank]
+    const int t = threadIdx.x;
+    const int col = t % ARG_COLS, range = t / ARG_COLS;
+    const int g = blockIdx.x;
+    const int d = blockIdx.y * ARG_COLS + col;
+    const int per = CEIL_DIVIDE(rank, ARG_SPLIT);
+    const int j0 = range * per;
+    const int j1 = min(j0 + per, rank);
+    const TW* fg = forget + (size_t) g * rank * dim + d;
+    const TW* gg = gain + (size_t) g * rank * dim + d;
+    const int ga = g < n_a ? g : n_a - 1;
+
+    for (int r0 = 0; r0 < rows; r0 += RB)
+    {
+        const int nr = min(RB, rows - r0);
+        __syncthreads();
+        for (int i = t; i < nr * rank; i += ARG_THREADS)
+        {
+            const int r = i / rank, k = i % rank;
+            const float* dp = dpart + ((size_t) g * splits * rows + r0 + r) * rank + k;
+            float v = 0.0f;
+            #pragma unroll 4
+            for (int s = 0; s < splits; ++s) v += dp[(size_t) s * rows * rank];
+            dv[r * rank + k] = v;
+        }
+        __syncthreads();
+
+        float f[RB], gn[RB];
+        #pragma unroll
+        for (int r = 0; r < RB; ++r) f[r] = gn[r] = 0.0f;
+        if (d < dim)
+        {
+            #pragma unroll 8
+            for (int j = j0; j < j1; ++j)
+            {
+                const float fw = arg_ld(fg + (size_t) j * dim);
+                const float gw = arg_ld(gg + (size_t) j * dim);
+                #pragma unroll
+                for (int r = 0; r < RB; ++r)
+                {
+                    if (r < nr)
+                    {
+                        const float dvr = dv[r * rank + j];
+                        f[r] = fmaf(fw, dvr, f[r]);
+                        gn[r] = fmaf(gw, dvr, gn[r]);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RB; ++r)
+        {
+            part[0][range][r][col] = f[r];
+            part[1][range][r][col] = gn[r];
+        }
+        __syncthreads();
+        if (range == 0 && d < dim)
+        {
+            for (int r = 0; r < nr; ++r)
+            {
+                float fs = part[0][0][r][col], gs = part[1][0][r][col];
+                #pragma unroll
+                for (int i = 1; i < ARG_SPLIT; ++i)
+                {
+                    fs += part[0][i][r][col];
+                    gs += part[1][i][r][col];
+                }
+                const int row = r0 + r;
+                const size_t ia = ((size_t) ga * rows + row) * dim + d;
+                const size_t im = ((size_t) g * rows + row) * dim + d;
+                out[im] = (1.0f - tanhf(fs)) * a[ia] + tanhf(gs) * m[im];
+            }
+        }
+    }
 }
 
 // Weighted RMS norm of the blended rows, fp16 out. One block per (row, gate)
@@ -615,9 +959,9 @@ void attn_res_gate
 
     TORCH_CHECK_DTYPE(a, kFloat);
     TORCH_CHECK_DTYPE(m, kFloat);
-    TORCH_CHECK_DTYPE(down, kFloat);
-    TORCH_CHECK_DTYPE(forget, kFloat);
-    TORCH_CHECK_DTYPE(gain, kFloat);
+    const bool w16 = down.dtype() == at::kHalf;
+    TORCH_CHECK((w16 || down.dtype() == at::kFloat) && forget.dtype() == down.dtype() && gain.dtype() == down.dtype(),
+                "attn_res_gate: down, forget and gain must all be fp32 or all fp16");
     TORCH_CHECK(a.dim() == 3 && m.dim() == 3 && down.dim() == 3 && forget.dim() == 3 && gain.dim() == 3,
                 "attn_res_gate: a, m (n, rows, dim), down (gates, rank, 2 dim), forget, gain (gates, rank, dim)");
     TORCH_CHECK(a.is_contiguous() && m.is_contiguous() && down.is_contiguous() && forget.is_contiguous() &&
@@ -630,7 +974,7 @@ void attn_res_gate
     TORCH_CHECK((n_a == 1 || n_a == gates) && a.size(1) == rows && a.size(2) == dim, "attn_res_gate: a must be (1 or gates, rows, dim)");
     TORCH_CHECK(down.size(0) == gates && down.size(2) == 2 * dim && forget.sizes() == gain.sizes() &&
                 forget.size(0) == gates && forget.size(1) == rank && forget.size(2) == dim, "attn_res_gate: weight shapes");
-    TORCH_CHECK(rank >= 1 && rank <= 65535, "attn_res_gate: rank");
+    TORCH_CHECK(rank >= 1 && rank <= 1024, "attn_res_gate: rank");
     TORCH_CHECK(out.numel() == (int64_t) gates * rows * dim, "attn_res_gate: out must be (gates, rows, dim)");
     int n_w = 0;
     if (norm_w.has_value())
@@ -646,22 +990,40 @@ void attn_res_gate
         TORCH_CHECK_DTYPE(out, kFloat);
     if (!rows || !gates) return;
 
+    // Rms factors of a and m where the mix did not leave them
+    TORCH_CHECK(rms_a.has_value() == rms_m.has_value(), "attn_res_gate: rms factors for both a and m or neither");
+    at::Tensor ra, rm;
+    if (rms_a.has_value())
+    {
+        TORCH_CHECK_DTYPE(rms_a.value(), kFloat);
+        TORCH_CHECK_DTYPE(rms_m.value(), kFloat);
+        TORCH_CHECK(rms_a.value().is_contiguous() && rms_a.value().numel() == (int64_t) n_a * rows &&
+                    rms_m.value().is_contiguous() && rms_m.value().numel() == (int64_t) gates * rows,
+                    "attn_res_gate: rms factors must be (n, rows)");
+        ra = rms_a.value().view({n_a, rows});
+        rm = rms_m.value().view({gates, rows});
+    }
+    else
+    {
+        ra = a.square().mean(std::vector<int64_t>{-1}, false).add(gate_eps).rsqrt();
+        rm = m.square().mean(std::vector<int64_t>{-1}, false).add(gate_eps).rsqrt();
+    }
+
     // Many rows: the low-rank products as matrix products, one gate at a time through two (rows, dim) buffers
     if (rows > ARG_WIDE_ROWS && dim <= ARG_FIN_PER * AR_THREADS)
     {
         at::Tensor a3 = a, m3 = m;
-        at::Tensor ra = rms_a.has_value() ? rms_a.value().view({n_a, rows}) : a3.square().mean(std::vector<int64_t>{-1}, false).add(gate_eps).rsqrt();
-        at::Tensor rm = rms_m.has_value() ? rms_m.value().view({gates, rows}) : m3.square().mean(std::vector<int64_t>{-1}, false).add(gate_eps).rsqrt();
+        at::Tensor down32 = down.to(at::kFloat), forget32 = forget.to(at::kFloat), gain32 = gain.to(at::kFloat);
         at::Tensor fbuf = at::empty({rows, dim}, a.options());
         at::Tensor gbuf = at::empty({rows, dim}, a.options());
         for (int g = 0; g < gates; ++g)
         {
             const int ga = g < n_a ? g : n_a - 1;
-            at::Tensor ag = a3.select(0, ga), mg = m3.select(0, g), dg = down.select(0, g);
+            at::Tensor ag = a3.select(0, ga), mg = m3.select(0, g), dg = down32.select(0, g);
             at::Tensor d = at::mm(ag, dg.narrow(1, 0, dim).t()).mul(ra.select(0, ga).unsqueeze(1));
             d.addcmul_(at::mm(mg, dg.narrow(1, dim, dim).t()), rm.select(0, g).unsqueeze(1));
-            at::mm_out(fbuf, d, forget.select(0, g));
-            at::mm_out(gbuf, d, gain.select(0, g));
+            at::mm_out(fbuf, d, forget32.select(0, g));
+            at::mm_out(gbuf, d, gain32.select(0, g));
             const float* nw = n_w ? (const float*) norm_w.value().data_ptr() + (size_t) (g < n_w ? g : n_w - 1) * dim : nullptr;
             const size_t og = (size_t) g * rows * dim;
             #define FINISH_ARGS                                                                         \
@@ -679,35 +1041,42 @@ void attn_res_gate
         return;
     }
 
-    // Scratch for the low-rank vectors and, ahead of the norm, the blended rows
-    at::Tensor dvec = dvec_in.has_value() ? dvec_in.value() : at::empty({gates, rows, rank}, a.options());
+    // Scratch for the partial low-rank vectors and, ahead of the norm, the blended rows
+    TORCH_CHECK(dim % 2 == 0, "attn_res_gate: even dim");
+    const int splits = attn_res_gate_splits(dim);
+    at::Tensor dpart = dvec_in.has_value() ? dvec_in.value() : at::empty({gates, splits, rows, rank}, a.options());
     at::Tensor blend = !n_w ? out : blend_in.has_value() ? blend_in.value() : at::empty({gates, rows, dim}, a.options());
-    TORCH_CHECK(dvec.dtype() == at::kFloat && dvec.is_contiguous() && dvec.numel() >= (int64_t) gates * rows * rank &&
+    TORCH_CHECK(dpart.dtype() == at::kFloat && dpart.is_contiguous() && dpart.numel() >= (int64_t) gates * splits * rows * rank &&
                 blend.is_contiguous() && blend.numel() >= (int64_t) gates * rows * dim && (!n_w || blend.dtype() == at::kFloat),
-                "attn_res_gate: scratch must be contiguous fp32 (gates, rows, rank) and (gates, rows, dim)");
+                "attn_res_gate: scratch must be contiguous fp32 (gates, splits, rows, rank) and (gates, rows, dim)");
 
-    TORCH_CHECK(rms_a.has_value() == rms_m.has_value(), "attn_res_gate: rms factors for both a and m or neither");
-    if (rms_a.has_value())
-    {
-        TORCH_CHECK_DTYPE(rms_a.value(), kFloat);
-        TORCH_CHECK_DTYPE(rms_m.value(), kFloat);
-        TORCH_CHECK(rms_a.value().is_contiguous() && rms_a.value().numel() == (int64_t) n_a * rows &&
-                    rms_m.value().is_contiguous() && rms_m.value().numel() == (int64_t) gates * rows,
-                    "attn_res_gate: rms factors must be (n, rows)");
+    #define GATE_LAUNCH(TW, RB)                                                                         \
+    {                                                                                                   \
+        attn_res_gate_down_kernel<TW, RB><<<dim3(gates, CEIL_DIVIDE(rank, ARG_DK), splits), ARG_THREADS, 0, stream>>>  \
+        (                                                                                               \
+            (const float*) a.data_ptr(), (const float*) m.data_ptr(), (const TW*) down.data_ptr(),     \
+            (const float*) ra.data_ptr(), (const float*) rm.data_ptr(),                                \
+            (float*) dpart.data_ptr(), rows, dim, rank, n_a                                             \
+        );                                                                                              \
+        attn_res_gate_blend_kernel<TW, RB><<<dim3(gates, CEIL_DIVIDE(dim, ARG_COLS)), ARG_THREADS,      \
+                                             sizeof(float) * RB * rank, stream>>>                       \
+        (                                                                                               \
+            (const float*) a.data_ptr(), (const float*) m.data_ptr(), (const float*) dpart.data_ptr(), \
+            (const TW*) forget.data_ptr(), (const TW*) gain.data_ptr(), (float*) blend.data_ptr(),     \
+            rows, dim, rank, n_a, splits                                                                \
+        );                                                                                              \
     }
-
-    attn_res_gate_down_kernel<<<dim3(rows, gates, rank), ARG_THREADS, 0, stream>>>
-    (
-        (const float*) a.data_ptr(), (const float*) m.data_ptr(), (const float*) down.data_ptr(),
-        (const float*) OPTPTR(rms_a), (const float*) OPTPTR(rms_m),
-        (float*) dvec.data_ptr(), rows, dim, rank, n_a, gate_eps
-    );
-    attn_res_gate_blend_kernel<<<dim3(rows, gates, CEIL_DIVIDE(dim, ARG_COLS)), ARG_THREADS, sizeof(float) * rank, stream>>>
-    (
-        (const float*) a.data_ptr(), (const float*) m.data_ptr(), (const float*) dvec.data_ptr(),
-        (const float*) forget.data_ptr(), (const float*) gain.data_ptr(), (float*) blend.data_ptr(),
-        rows, dim, rank, n_a
-    );
+    #define GATE_LAUNCH_RB(TW)                                                                          \
+    {                                                                                                   \
+        if (rows <= 1)      GATE_LAUNCH(TW, 1)                                                          \
+        else if (rows <= 2) GATE_LAUNCH(TW, 2)                                                          \
+        else if (rows <= 4) GATE_LAUNCH(TW, 4)                                                          \
+        else                GATE_LAUNCH(TW, ARG_RB)                                                     \
+    }
+    if (w16) GATE_LAUNCH_RB(half)
+    else     GATE_LAUNCH_RB(float)
+    #undef GATE_LAUNCH_RB
+    #undef GATE_LAUNCH
     if (n_w)
         attn_res_gate_norm_kernel<<<dim3(rows, gates), AR_THREADS, 0, stream>>>
         (
