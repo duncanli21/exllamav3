@@ -3119,7 +3119,11 @@ def paged_attn_triton_prefill(
                 far_m = g_tensor_cache.get_bucketed(q.device, bsz * q_len * n_q_heads, torch.float32, "pfr_m")
                 far_l = g_tensor_cache.get_bucketed(q.device, bsz * q_len * n_q_heads, torch.float32, "pfr_l")
                 blackwell_far = not ROCM and device_capability(q.device)[0] >= 10
+                # sm_75 (64 KB smem): no 128-row tile fits with the relative-bias bank; walk down to 16x16
+                sm75_far = device_capability(q.device) == (7, 5)
                 far_cands = (
+                    [(64, 32, 4, 1), (32, 32, 4, 1), (32, 16, 4, 1), (16, 16, 4, 1)]
+                    if sm75_far else
                     [(128, 32, 4, 3), (128, 64, 8, 2), (128, 32, 8, 2), (128, 32, 4, 2), (128, 32, 8, 1), (64, 32, 4, 1)]
                     if blackwell_far else
                     [(128, 64, 8, 2), (128, 32, 8, 2), (128, 32, 4, 2), (128, 32, 8, 1), (64, 32, 4, 1)]
@@ -3147,7 +3151,12 @@ def paged_attn_triton_prefill(
             else:
                 far_acc = far_m = far_l = q
 
-            near_cands = [(64, 64, 8, 2), (64, 64, 8, 1), (64, 64, 4, 1)]
+            # sm_75: the smallest stock tile (64x64, 4 warps, 1 stage) needs ~68 KB; down to 16x16 fits
+            near_cands = (
+                [(64, 32, 4, 1), (32, 32, 4, 1), (32, 16, 4, 1), (16, 16, 4, 1)]
+                if device_capability(q.device) == (7, 5) else
+                [(64, 64, 8, 2), (64, 64, 8, 1), (64, 64, 4, 1)]
+            )
             near_key = (head_dim, hd_pad, d_rel, d_rel_pad, new_kv_mode, need_far, far_bm,
                         window_left >= 0, has_sinks, sink_rows, wide_index, page_size, rel_extent)
             def _near_args(cfg):
