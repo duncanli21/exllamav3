@@ -1122,6 +1122,14 @@ attention weights per layer next to about 520 MB of experts). Prefill attention 
 and the cache takes its full size on each rank. The ranks compute the same output independently and
 must agree on it to the bit, so loading refuses devices of different models.
 
+### `EXL3_TP_MOE_TENSOR_SPLIT` (default: `0`)
+
+Tensor parallelism: default of the `moe_tensor_split` TP option (which overrides it), for loaders that
+pass no `tp_options` (TabbyAPI). `1` splits every expert's intermediate channels across the ranks in
+128-channel blocks instead of handing each rank a range of whole experts. At decode each rank then
+runs every routed expert at part width, rather than whichever of the token's experts fall in its
+range.
+
 ## Debug
 
 ### `ROCPROFILER_REGISTER_ENABLED` (ROCm; set to `0` on import unless already set)

@@ -1904,7 +1904,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             self.ups[0].recons_size(),
             self.downs[0].recons_size()
         )
-        use_tp_split = options.get("moe_tensor_split", False)
+        # (EXL3_TP_MOE_TENSOR_SPLIT stands in for the option where the loader is not called directly)
+        use_tp_split = options.get("moe_tensor_split", os.environ.get("EXL3_TP_MOE_TENSOR_SPLIT", "0") != "0")
         tpa = MoETPAllocation(
             module = self,
             tensor_split = use_tp_split,
