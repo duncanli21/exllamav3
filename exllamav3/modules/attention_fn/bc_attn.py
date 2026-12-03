@@ -53,7 +53,8 @@ bc_attn_enable = os.environ.get("EXL3_BC_ATTN", "1") != "0"
 # EXL3_BC_ATTN_TRACE=1: print build/decline per module/layer (activation check for A/B tests)
 _bc_trace = os.environ.get("EXL3_BC_ATTN_TRACE", "0") != "0"
 # EXL3_TP_BC_CONV=1: tensor-parallel ranks take the graph path for modules with key / value convolutions too
-# (Inkling2), over the conv tails of the rank's shard. Off by default: a rank's step then runs eagerly
+# (Inkling2), over the conv tails of the rank's shard. Off by default: a rank's step then runs eagerly. A rank
+# holding the whole layer (EXL3_TP_ATTN_REPLICATE, model_tp_alloc.tp_attn_replicated) takes it regardless
 _tp_conv = os.environ.get("EXL3_TP_BC_CONV", "0") != "0"
 
 def _trace_build(m, result, kind, split_inputs = False):
@@ -951,12 +952,12 @@ def _module_eligible(m, split_inputs: bool = False):
 def step_extras(m, params: dict, bsz: int, seqlen: int) -> dict | None:
     """Per-call arguments of the Inkling2-family stages for BCAttn.step: the layer's conv tails, the batch's
     slots in them and the conv mode, and the query positions for log position scales. None when the step
-    cannot take the graph path (convolutions without recurrent states, or on a tensor-parallel rank without
-    EXL3_TP_BC_CONV)."""
+    cannot take the graph path (convolutions without recurrent states, or on a tensor-parallel rank with a head
+    split of the layer and without EXL3_TP_BC_CONV)."""
     a = {}
     if getattr(m, "k_conv", None) is not None:
         rsg = params.get("recurrent_states")
-        if not rsg or (rsg[0].exported and not _tp_conv):
+        if not rsg or (rsg[0].exported and not (_tp_conv or getattr(m, "tp_replicated", False))):
             trace_step(m, "tensor-parallel rank without EXL3_TP_BC_CONV" if rsg else "convolutions without recurrent states")
             return None
         a["conv_state"] = m.k_conv.tails(params).buf

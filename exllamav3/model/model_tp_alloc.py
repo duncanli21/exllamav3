@@ -1,5 +1,6 @@
 from ..util.misc import ratio_split
 import heapq
+import os
 
 
 def top_k_mask_(lst, k):
@@ -81,6 +82,38 @@ class TPAllocation:
             + tokens * self.overhead_to_split * s // channels
             + self.recons_temp * s // channels
         )
+
+
+class TPReplicated(TPAllocation):
+    """
+    A component every active device holds whole: storage, per-token overhead and reconstruction temp count in
+    full on each device. Its single channel lands on one device in the plan, which the module's import ignores
+    """
+
+    def __init__(self, key: str, storage: int, overhead_per_token: int, recons_temp: int):
+        super().__init__(
+            key = key,
+            storage_per_device = storage,
+            overhead_per_device = overhead_per_token,
+            recons_temp = recons_temp,
+        )
+
+    def overhead(self, tokens: int, s: int, channels: int) -> int:
+        return tokens * self.overhead_per_device + self.recons_temp
+
+
+def tp_attn_replicated(options: dict) -> bool:
+    """
+    Attention layers whole on every rank (tp_options["attn_replicate"], default EXL3_TP_ATTN_REPLICATE): each rank
+    computes the whole layer, so its output needs no all-reduce, and a whole layer keeps the graph-captured
+    decode step, which a head split can lose (Inkling2: the relative-bias states of a rank's heads start inside
+    a 128-channel block of their projection). The ranks then compute the same output independently, which
+    takes devices of one model (see Model_TPMixin._load_tp)
+    """
+    v = options.get("attn_replicate")
+    if v is None:
+        v = os.environ.get("EXL3_TP_ATTN_REPLICATE", "0") != "0"
+    return bool(v)
 
 
 class TPAllocator:

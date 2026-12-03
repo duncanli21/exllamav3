@@ -20,7 +20,7 @@ from ..cache.recurrent import (
     mp_cache_recurrent_clear,
     new_checkpoint_handle,
 )
-from ..model.model_tp_alloc import TPAllocation, tp_add_layer, tp_layer_key
+from ..model.model_tp_alloc import TPAllocation, TPReplicated, tp_add_layer, tp_layer_key, tp_attn_replicated
 from ..util import profile_opt
 from ..cache.recurrent import host_copy
 from .short_conv import assign_conv_tails, make_tail_bank, TailLayerState, mp_cache_short_conv_recurrent_rewind
@@ -441,6 +441,8 @@ class SlidingAttention(Module):
         self.recurrent_layers = []
         self.tp_recurrent_lookup = {}
         self.tp_reduce = False
+        # Tensor-parallel rank holding the whole layer (tp_attn_replicated): no output reduction
+        self.tp_replicated = False
         self.bc_attn = {}
         self.headwise_gate = False
         self.g_proj = None
@@ -1406,6 +1408,11 @@ class SlidingAttention(Module):
             self.v_proj.recons_size(),
             self.o_proj.recons_size(),
         )
+        if tp_attn_replicated(options):
+            # Whole on every rank (window states included): the head split's storage and overheads in full
+            self.tp_replicated = True
+            return [TPReplicated(self.key, storage, overhead_d + overhead_s, recons)]
+        self.tp_replicated = False
         channel_width = 1
         channels_to_split = self.num_kv_heads
         # EXL3 tensors split on 128-channel boundaries: widen the unit to as many K/V heads as
@@ -1460,6 +1467,7 @@ class SlidingAttention(Module):
                 "gate_softplus": self.gate_softplus,
             },
             "num_kv_heads": self.num_kv_heads,
+            "tp_replicated": self.tp_replicated,
             "n_gqa": self.num_q_heads // self.num_kv_heads,
             **{name: _export(getattr(self, name, None)) for name in (
                 "q_norm",
@@ -1492,8 +1500,11 @@ class SlidingAttention(Module):
         full_gate = exported["kwargs"]["full_gate"]
         n_gqa = exported["n_gqa"]
         device = local_context["device"]
-        first, last, unit = plan[key]
-        assert unit == "heads"
+        if exported.get("tp_replicated"):
+            first, last = 0, exported["num_kv_heads"]
+        else:
+            first, last, unit = plan[key]
+            assert unit == "heads"
         num_kv_heads = last - first
         num_q_heads = num_kv_heads * n_gqa
 
@@ -1572,7 +1583,8 @@ class SlidingAttention(Module):
         module.tp_kv_first = first
         module.tp_kv_total = exported["num_kv_heads"]
         module.device = device
-        if not kwargs.get("skip_reduction"):
+        module.tp_replicated = bool(exported.get("tp_replicated"))
+        if not kwargs.get("skip_reduction") and not module.tp_replicated:
             module.tp_reduce = True
             module.tp_owner = module.tp_single_owner(local_context, key)
 

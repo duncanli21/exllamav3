@@ -1109,6 +1109,19 @@ Opt-in for Inkling 2 under tensor parallelism: enables the graph-captured C++ de
 (`BC_Attention`) on layers with K/V convolutions by staging convolution tails per rank. `0` keeps
 the eager Python path.
 
+### `EXL3_TP_ATTN_REPLICATE` (default: `0`)
+
+Tensor parallelism: every rank holds each attention layer (`Attention`, `SlidingAttention`; QSA layers
+excepted) whole, with its K/V cache and window states, instead of a share of its heads.
+`tp_options = {"attn_replicate": ...}` overrides the variable. Each rank computes the whole layer, so
+the attention output needs no all-reduce (one collective per layer instead of two), and the whole layer
+keeps the graph-captured decode step (`BC_Attention`). A head split loses that step on Inkling 2, whose
+per-rank relative-bias states begin inside a 128-channel block of their projection. Worth it where
+attention is a small share of the weights and decode is launch-bound (Inkling 2: about 14 MB of
+attention weights per layer next to about 520 MB of experts). Prefill attention is not split either,
+and the cache takes its full size on each rank. The ranks compute the same output independently and
+must agree on it to the bit, so loading refuses devices of different models.
+
 ## Debug
 
 ### `ROCPROFILER_REGISTER_ENABLED` (ROCm; set to `0` on import unless already set)
