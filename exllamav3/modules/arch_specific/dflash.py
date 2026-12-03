@@ -12,6 +12,9 @@ class DFlashInputLayer(Module):
 
     # Class-level so it also exists on instances built without __init__ (tests)
     mask_embedding = None
+    # Leading modules of the target that make its input embedding: the table, plus the embedding norm on
+    # targets that normalize it (Inkling2; set by the drafter's attach_to)
+    embed_modules = 1
 
     def __init__(
         self,
@@ -118,8 +121,14 @@ class DFlashInputLayer(Module):
         bsz, seqlen = x.shape
         noise_mask = torch.full((bsz, self.native_draft_len - 1), self.mask_token_id, dtype = torch.long)
         x = torch.cat((x, noise_mask), dim = -1)
-        if not self.attached_model().loaded_tp:
+        if not self.attached_model().loaded_tp and self.embed_modules == 1:
             x = self.attached_model().modules[0].forward(x, params)
+        elif not self.attached_model().loaded_tp:
+            # Table and norm may sit on different devices (autosplit); each takes its input over, with params of
+            # its own, as the target's forward and the Inkling2 drafter's input do
+            p = {}
+            for m in self.attached_model().modules[:self.embed_modules]:
+                x = m.forward(m.prepare_for_device(x, p), p)
         else:
             x = self.attached_model().tp_producer.send(x)
             x = self.attached_model().tp_dispatch_master(mp_model_forward_embedding, (x, params))
