@@ -391,6 +391,8 @@ class BCAttn:
             _HAS_GATHER,
             combine_subtiles,
             decode_row_layout,
+            rel_gather_width,
+            pq_multi_decode_config,
             _paged_attn_decode_split_kernel,
             _paged_attn_decode_combine_kernel,
             _paged_attn_decode_split_kernel_pq,
@@ -444,11 +446,11 @@ class BCAttn:
             rb = self.module.rel_bias
             d_rel = rb.d_rel
             d_rel_pad = max(16, triton.next_power_of_2(d_rel))
-            if q_len > 1 and not _HAS_GATHER:
+            if q_len > 1:
+                block_n, split_warps, split_stages = pq_multi_decode_config(dev, block_n, split_warps, split_stages)
+            t_w = rel_gather_width(dev, block_n, q_len) if q_len > 1 else 16
+            if q_len > 1 and t_w and not _HAS_GATHER:
                 raise BCKernelTooLarge("BC_Attention: factored rel_bias with q_len > 1 requires tl.gather")
-            t_w = triton.next_power_of_2(block_n + max(q_len - 1, 0)) if q_len > 1 else 16
-            if q_len > 1 and not ROCM:
-                split_warps, split_stages = 8, 1
             split_kernel, combine_kernel = _paged_attn_decode_split_kernel_pq, _paged_attn_decode_combine_kernel_pq
             sig = sig | {
                 "rel": "*fp16:16", "rel_bank": "*fp16:16",
@@ -456,7 +458,7 @@ class BCAttn:
                 "D_REL": "constexpr", "D_REL_PAD": "constexpr", "T_W": "constexpr",
             }
             consts = consts | dict(
-                SINK_ROWS = True, REL_EXTENT = rb.extent,
+                SINK_ROWS = True, REL_EXTENT = rb.extent, BLOCK_N = block_n,
                 D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
             )
         k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
