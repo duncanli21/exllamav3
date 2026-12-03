@@ -1,11 +1,13 @@
 """
-Whole-step CUDA graphs for decode-sized forwards in layer-split mode (EXL3_STEP_GRAPH=1, off by default).
+Whole-step CUDA graphs for decode-sized forwards: layer split (EXL3_STEP_GRAPH=1) and tensor parallel
+(EXL3_TP_STEP_GRAPH=1, native backend), both off by default.
 
 On a slow host the decode step is bound by Python and launch overhead rather than by the GPU: the per-module walk
 and its ~6 extension calls per layer cost ~0.5 ms of host time per layer execution on a 1.7 GHz Xeon, against
 ~0.25-0.3 ms of GPU work (Inkling 2, 48 layer executions per token). This captures each run of graph-safe modules
-that share a device (a segment of Model_LSMixin.run_section) as one torch CUDA graph per input signature and
-replays it, so a step costs a few small input uploads and one graph launch per device.
+that share a device (a segment of Model_LSMixin.run_section, or of a tensor-parallel rank's module walk) as one
+torch CUDA graph per input signature and replays it, so a step costs a few small input uploads and one graph
+launch per device.
 
 How a segment is replayed:
 - The modules read their per-step device inputs through get_for_device (block table, sequence lengths, positions,
@@ -18,6 +20,10 @@ How a segment is replayed:
   eagerly.
 - Changes the modules make to params (exported states for drafters, the layer instance, ...) are recorded at
   capture and repeated after each replay; the tensors involved live in the graph's pool and are refreshed by it.
+- Host-side work a module does next to the kernels it enqueues, other than params changes, registers itself
+  during the capture (on_replay) and runs before each replay: the tensor-parallel all-reduce's CPU job queue
+  entries (model_tp_backend.TPBackendNative.all_reduce). The collective kernels themselves find their stages in
+  device-written counters and capture like any other kernel.
 - The extension's own per-module graphs cannot be launched inside a capture (cudaGraphLaunch is not capturable),
   so this mode turns them off (EXL3_GRAPHS=0) and the BC paths run their kernels directly into the step graph.
 - Each device captures on a stream of its own: torch's default capture stream belongs to the device that was
@@ -32,10 +38,13 @@ import os
 from collections import OrderedDict
 import torch
 
-enabled = os.environ.get("EXL3_STEP_GRAPH", "0") == "1"
+ls_enabled = os.environ.get("EXL3_STEP_GRAPH", "0") == "1"
+tp_enabled = os.environ.get("EXL3_TP_STEP_GRAPH", "0") == "1"
+# The input hooks (get_for_device, step_input) are live in either mode
+enabled = ls_enabled or tp_enabled
 if enabled:
     # Read once by the extension when its first graph object is built: the BC paths must not capture graphs of
-    # their own, since launching one inside the step capture is not supported
+    # their own, since launching one inside the step capture is not supported. Inherited by the TP workers
     os.environ["EXL3_GRAPHS"] = "0"
 
 WARMUP = int(os.environ.get("EXL3_STEP_GRAPH_WARMUP", "2"))
@@ -50,6 +59,8 @@ _VARYING_SCALARS = {"position"}
 _recorder = None
 _pools = {}
 _streams = {}
+_capture_actions = None     # host actions of the capture in progress, see on_replay
+_capture_count = 0
 
 
 class _Recorder:
@@ -95,6 +106,22 @@ def fail_guard(params: dict):
         r.guard_failed = True
 
 
+def capturing() -> bool:
+    """True while a step graph is being captured: kernels are recorded, not run"""
+    return _capture_actions is not None
+
+
+def capture_id() -> int:
+    """Serial number of the capture in progress (or the last one), for callers that batch their on_replay work"""
+    return _capture_count
+
+
+def on_replay(fn):
+    """During a capture: fn() is host-side work belonging to the kernels just recorded, to be done before every
+    launch of the graph (the capture's own first launch included) instead of now"""
+    _capture_actions.append(fn)
+
+
 def _capturable(module) -> bool:
     name = type(module).__name__
     if name == "TransformerBlock":
@@ -106,7 +133,8 @@ def _capturable(module) -> bool:
 
 
 def segments(model, a: int, b: int) -> list[tuple[int, int, bool]]:
-    """fwd_modules[a:b] cut into (start, end, capturable) runs, cached per range"""
+    """fwd_modules[a:b] cut into (start, end, capturable) runs, cached per range. model: anything with a
+    fwd_modules list of (module, layer instance, module index) and a __dict__ for the graph state"""
     cache = model.__dict__.setdefault("_step_segments", {})
     segs = cache.get((a, b))
     if segs is None:
@@ -161,6 +189,20 @@ def _key(x: torch.Tensor, params: dict, a: int, b: int):
     return (a, b, tuple(x.shape), x.dtype, tuple(items))
 
 
+def _key_diff(new, old) -> str:
+    """What sets a new key apart from the segment's previous one (EXL3_STEP_GRAPH_VERBOSE)"""
+    if old is None:
+        return "first"
+    out = []
+    if new[2:4] != old[2:4]:
+        out.append(f"input {new[2]} {new[3]} (was {old[2]} {old[3]})")
+    n, o = dict(new[4]), dict(old[4])
+    for k in sorted(set(n) | set(o), key = str):
+        if n.get(k, "<absent>") != o.get(k, "<absent>"):
+            out.append(f"{k}: {str(n.get(k, '<absent>'))[:80]} (was {str(o.get(k, '<absent>'))[:80]})")
+    return "; ".join(out)
+
+
 class _Entry:
     def __init__(self):
         self.runs = 0
@@ -171,6 +213,7 @@ class _Entry:
         self.inputs = None      # [(params key, device buffer, pinned staging or None)]
         self.derived = None     # [(dev_cache key, device buffer, staging, make, guard, effect)]
         self.effects = None     # [(params key, kind, value)]
+        self.host = None        # [fn()] host actions before each launch (on_replay)
 
 
 class _Segment:
@@ -178,9 +221,9 @@ class _Segment:
         self.entries = OrderedDict()
 
 
-def run(model, x: torch.Tensor, params: dict, a: int, b: int, run_range) -> torch.Tensor:
+def run(model, x: torch.Tensor, params: dict, a: int, b: int, run_range, on_segment = None) -> torch.Tensor:
     """Forward fwd_modules[a:b] of a decode step through the step graphs; run_range(x, params, i, j) runs modules
-    eagerly"""
+    eagerly. on_segment(x, i, j), if given, sees the output of each segment that ran as a graph"""
     global _recorder
     rows = x.shape[0] * x.shape[1] if x.dim() >= 2 else 0
     if rows == 0 or rows > MAX_ROWS:
@@ -196,6 +239,9 @@ def run(model, x: torch.Tensor, params: dict, a: int, b: int, run_range) -> torc
         seg = segs_state.setdefault((i, j), _Segment())
         e = seg.entries.get(key)
         if e is None:
+            if _verbose:
+                last = next(reversed(seg.entries)) if seg.entries else None
+                print(f" -- step graph: segment {i}..{j} new key: {_key_diff(key, last)}", flush = True)
             e = seg.entries[key] = _Entry()
             if len(seg.entries) > MAX_GRAPHS:
                 seg.entries.popitem(last = False)
@@ -205,6 +251,8 @@ def run(model, x: torch.Tensor, params: dict, a: int, b: int, run_range) -> torc
         elif e.graph is not None:
             if all(g is None or g(params) for _, _, _, _, g, _ in e.derived):
                 x = _replay(e, x, params)
+                if on_segment is not None:
+                    on_segment(x, i, j)
             else:
                 x = run_range(x, params, i, j)
         elif e.runs < WARMUP:
@@ -225,7 +273,9 @@ def run(model, x: torch.Tensor, params: dict, a: int, b: int, run_range) -> torc
             e.inputs = rec.inputs
             e.derived = rec.derived
         else:
-            x = _capture(e, x, params, i, j, run_range, key)
+            x, graphed = _capture(e, x, params, i, j, run_range, key)
+            if graphed and on_segment is not None:
+                on_segment(x, i, j)
     return x
 
 
@@ -254,6 +304,8 @@ def _replay(e: _Entry, x: torch.Tensor, params: dict) -> torch.Tensor:
         _stage(buf, host, make(params))
         if effect is not None:
             effect(params)
+    for fn in e.host:
+        fn()
     e.graph.replay()
     _apply_effects(e, params)
     return e.out
@@ -277,7 +329,10 @@ def _capture_stream(dev: torch.device) -> torch.cuda.Stream:
     return s
 
 
-def _capture(e: _Entry, x: torch.Tensor, params: dict, i: int, j: int, run_range, key) -> torch.Tensor:
+def _capture(e: _Entry, x: torch.Tensor, params: dict, i: int, j: int, run_range, key) -> tuple[torch.Tensor, bool]:
+    """Capture the segment and run this step through the graph: (output, True), or (output, False) after an
+    eager run when the capture failed"""
+    global _recorder, _capture_actions, _capture_count
     dev = x.device
     # Static buffers for the recorded per-step inputs, filled for this step, and a dev_cache holding only them for
     # the capture run: anything else uploaded or derived before this segment belongs to this step alone
@@ -303,17 +358,20 @@ def _capture(e: _Entry, x: torch.Tensor, params: dict, i: int, j: int, run_range
     if pool is None:
         pool = _pools[dev.index] = torch.cuda.graph_pool_handle()
     g = torch.cuda.CUDAGraph()
-    global _recorder
     rec = _Recorder(params)
+    actions = []
     try:
         torch.cuda.synchronize(dev)
         with torch.cuda.device(dev):
             _recorder = rec
+            _capture_actions = actions
+            _capture_count += 1
             try:
                 with torch.cuda.graph(g, pool = pool, stream = _capture_stream(dev), capture_error_mode = "thread_local"):
                     out = run_range(e.static_x, params, i, j)
             finally:
                 _recorder = None
+                _capture_actions = None
         if rec.guard_failed:
             raise RuntimeError("host-side branch (guard) taken during the capture run")
         extra = (set(rec.inputs) - set(e.inputs)) | (set(rec.derived) - set(e.derived))
@@ -332,7 +390,7 @@ def _capture(e: _Entry, x: torch.Tensor, params: dict, i: int, j: int, run_range
             if n is not None:
                 del v[n:]
         params["dev_cache"] = dev_cache_outer if dev_cache_outer is not None else {}
-        return run_range(x, params, i, j)
+        return run_range(x, params, i, j), False
     # What the modules did to params, repeated after each replay
     effects = []
     for k, v in params.items():
@@ -350,14 +408,17 @@ def _capture(e: _Entry, x: torch.Tensor, params: dict, i: int, j: int, run_range
         if k not in params:
             effects.append((k, "del", None))
     params["dev_cache"] = dev_cache_outer if dev_cache_outer is not None else {}
-    e.graph, e.out, e.inputs, e.derived, e.effects = g, out, inputs, derived, effects
+    e.graph, e.out, e.inputs, e.derived, e.effects, e.host = g, out, inputs, derived, effects, actions
     if _verbose:
-        print(f" -- step graph: captured segment {i}..{j} rows {x.shape[0] * x.shape[1]}: {len(inputs)} inputs, "
-              f"{len(derived)} derived, effects {[k for k, _, _ in effects]}", flush = True)
+        print(f" -- step graph: captured segment {i}..{j} on {dev} rows {x.shape[0] * x.shape[1]}: "
+              f"{len(inputs)} inputs, {len(derived)} derived, {len(actions)} host actions, "
+              f"effects {[k for k, _, _ in effects]}", flush = True)
     # The capture ran no kernels: run the step through the graph. The params effects already happened
     for *_, effect in derived:
         if effect is not None:
             effect(params)
+    for fn in actions:
+        fn()
     e.static_x.copy_(x)
     g.replay()
-    return out
+    return out, True
