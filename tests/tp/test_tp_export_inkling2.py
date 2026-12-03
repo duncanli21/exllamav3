@@ -17,6 +17,7 @@ Bare modules on the CPU with synthetic weights (no config, no workers, loading s
 for the quantized projections), through the reference forwards where numbers are compared.
 """
 
+import os
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -26,10 +27,12 @@ import torch
 from exllamav3.cache.fp16 import CacheLayer_fp16
 from exllamav3.cache.recurrent import mp_cache_recurrent_clear, mp_cache_recurrent_stash, mp_cache_recurrent_unstash
 from exllamav3.model.model import Model
-from exllamav3.model.model_tp_alloc import tp_add_layer, tp_layer_instances, tp_layer_key
+from exllamav3.model.model_tp_alloc import (
+    TPAllocation, TPAllocator, TPReplicated, tp_add_layer, tp_layer_instances, tp_layer_key,
+)
 from exllamav3.model.model_tp_fn import mp_cache_page_copy, mp_cpu_cache_tensors, mp_model_forward, mp_set_fwd_modules
 from exllamav3.modules import RMSNorm
-from exllamav3.modules import attn_residual
+from exllamav3.modules import attn_residual, block_sparse_mlp
 from exllamav3.modules.arch_specific.inkling2_mtp import Inkling2DraftInput
 from exllamav3.modules.attention_fn import bc_attn
 from exllamav3.modules.attn import Attention
@@ -606,7 +609,7 @@ def test_attention_allocation_counts_tails_and_bias_projection():
     assert (tpa.channel_unit, tpa.channels_to_split * tpa.channel_width) == ("heads", KV_HEADS)
 
 
-def test_moe_export_carries_both_softcaps():
+def moe() -> BlockSparseMLP:
     class Proj(FakeChild):
         out_features = 128
 
@@ -618,8 +621,102 @@ def test_moe_export_carries_both_softcaps():
         interm_dtype = torch.half, out_dtype = torch.float,
     )
     mlp.device = CPU
-    kwargs = mlp.tp_export({}, FakeProducer())["kwargs"]
+    return mlp
+
+
+def test_moe_export_carries_both_softcaps():
+    kwargs = moe().tp_export({}, FakeProducer())["kwargs"]
     assert (kwargs["activation_fn"], kwargs["act_limit"], kwargs["act_limit2"]) == ("swiglu_softcap", 7.0, 5.0)
+
+
+@pytest.mark.parametrize("num_local_experts", [1, 2])
+def test_moe_rank_takes_the_routed_decode_call_and_reduces_after_it(num_local_experts):
+    # A rank that routes for itself runs router and fused kernels as one call, on an expert range (1 of 2) or
+    # a channel slice of every expert (2 of 2), then reduces its partial sum
+    calls = []
+
+    class BC:
+        def set_router(self, *args):
+            calls.append("set_router")
+
+        def run_bszN_routed(self, y, logits, sel, w):
+            calls.append(("routed", tuple(y.shape)))
+
+    mlp = moe()
+    mlp.config = SimpleNamespace(infer_params = SimpleNamespace(no_reconstruct = False))
+    mlp.bc, mlp.is_quantized, mlp.num_local_experts, mlp.tp_reduce = BC(), True, num_local_experts, True
+    mlp.routing_cfg = SimpleNamespace(
+        gate_tensor = None, gate_tensor_t = None, gate_i8 = None, gate_sb = None, routed_scaling_factor = 1.0,
+        router_logits_bsz1 = None, selected_experts_bsz1 = None, routing_weights_bsz1 = None,
+    )
+    out_bszn = torch.randn(4, HIDDEN)
+    mlp.experts_cfg = SimpleNamespace(out_bszn = out_bszn)
+    with patch.object(block_sparse_mlp, "_gate_t", lambda cfg: None), \
+         patch.object(block_sparse_mlp, "_esb_h", lambda cfg: None):
+        backend = RecordingBackend()
+        y = mlp.forward(torch.randn(1, 1, HIDDEN).half(), {"backend": backend})
+    assert calls == ["set_router", ("routed", (1, HIDDEN))]
+    assert backend.calls == [("all_reduce", True)] and backend.tensors == [((1, 1, HIDDEN), torch.float)]
+    assert y.data_ptr() == out_bszn.data_ptr() and y.shape == (1, 1, HIDDEN)
+
+    # Outside tensor parallelism an expert range is a CPU split, which the routed call does not cover
+    mlp.tp_reduce, mlp.bc_routable = False, None
+    with patch.object(block_sparse_mlp, "_gate_t", lambda cfg: None), \
+         patch.object(block_sparse_mlp, "_esb_h", lambda cfg: None):
+        assert mlp._bc_route_arm() == (num_local_experts == 2)
+
+
+# Attention whole on every rank (EXL3_TP_ATTN_REPLICATE)
+
+@pytest.mark.parametrize("cls", [Attention, SlidingAttention])
+def test_replicated_attention_allocates_the_whole_layer_on_every_device(cls):
+    m, _ = attention(cls, projections = lambda key: FakeLinear(key, torch.zeros(4, 4)))
+    with patch.dict(os.environ, {"EXL3_TP_ATTN_REPLICATE": "0"}):
+        split, = m.make_tp_allocation({})
+        assert type(split) is TPAllocation and not m.tp_replicated
+        whole, = m.make_tp_allocation({"attn_replicate": True})
+    assert isinstance(whole, TPReplicated) and m.tp_replicated
+    assert (whole.storage_per_device, whole.storage_to_split) == (split.storage_to_split, 0)
+    full = split.overhead(16, split.channels_to_split, split.channels_to_split)
+    assert whole.overhead(16, 0, 1) == whole.overhead(16, 1, 1) == full
+    allocator = TPAllocator([whole], 16, 16)
+    allocator.initial_split([1 << 30, 1 << 30])
+    assert allocator.estimate_storage == [whole.storage_per_device] * 2
+    # The environment decides without the option, which overrides it
+    with patch.dict(os.environ, {"EXL3_TP_ATTN_REPLICATE": "1"}):
+        assert isinstance(m.make_tp_allocation({})[0], TPReplicated)
+        assert type(m.make_tp_allocation({"attn_replicate": False})[0]) is TPAllocation and not m.tp_replicated
+
+
+@pytest.mark.parametrize("cls", [Attention, SlidingAttention])
+@pytest.mark.parametrize("planned", [(0, 1), (1, 1)])
+def test_replicated_attention_shard_is_the_whole_layer_on_the_graph_path(cls, planned):
+    m, site_convs = attention(cls)
+    m.tp_replicated = True
+    exported = m.tp_export({}, FakeProducer())
+    with stub_loading(cls):
+        convs = [CausalConv.tp_import(rank(), c.tp_export({}, FakeProducer()), {}) for c in site_convs]
+        # (the plan gives the allocation's single channel to one device; every rank imports the whole layer)
+        shard = cls.tp_import(rank(), exported, {m.key: (*planned, None)}, conv_tails = convs)
+    assert (shard.num_kv_heads, shard.num_q_heads, shard.tp_kv_first, shard.tp_kv_total) == (KV_HEADS, Q_HEADS, 0, KV_HEADS)
+    assert shard.tp_replicated and not shard.tp_reduce and shard.tp_owner is None
+    assert torch.equal(shard.k_conv.weight, m.k_conv.weight) and torch.equal(shard.q_norm.scale, m.q_norm.scale)
+    # The whole relative-bias projection, from its first column: what the graph step reads
+    assert shard.rel_bias.proj_first == 0 and torch.equal(shard.rel_bias.proj.weight, m.rel_bias.proj.weight)
+    assert shard.sink_proj.split == (True, 0, Q_HEADS)
+    states = tp_layer_instances(shard.tp_recurrent_lookup, CACHE_ID)
+    if cls is Attention:
+        assert all(layer.shape[2] == KV_HEADS for layer in tp_layer_instances(shard.tp_cache_lookup, CACHE_ID))
+    else:
+        assert all(s.k_state.shape[2] == KV_HEADS for s in states)
+
+    # The graph step takes the rank's conv tails without EXL3_TP_BC_CONV
+    slots = torch.tensor([0], dtype = torch.int32)
+    params = {"recurrent_states": [SimpleNamespace(exported = True, cache = CACHE_ID)], "recurrent_slots": slots,
+              "recurrent_history": True, "layer_instance": 1}
+    with patch.object(bc_attn, "_tp_conv", False):
+        extras = bc_attn.step_extras(shard, params, 1, 1)
+    assert extras["conv_state"] is states[1].tails.buf and extras["conv_mode"] == 1
 
 
 # The block drafter on a tensor-parallel target

@@ -4,7 +4,7 @@ import torch
 from multiprocessing import Process, Pipe
 from multiprocessing.reduction import ForkingPickler
 from ..util import find_free_port
-from .model_tp_alloc import TPAllocator
+from .model_tp_alloc import TPAllocator, TPReplicated
 import os
 from typing import Callable
 from ..util.memory import touch_device_measure_vram
@@ -623,6 +623,19 @@ class Model_TPMixin:
         components = []
         for m in modules:
             components += m.make_tp_allocation(tp_options)
+        # Replicated components (tp_attn_replicated) run on every rank independently and feed the replicated
+        # residual stream, which the ranks must agree on to the bit (replicated routing reads it): only kernels
+        # configured the same way, i.e. devices of one model, give the same output
+        if any(isinstance(c, TPReplicated) for c in components):
+            kinds = {
+                (p.name, p.major, p.minor, p.multi_processor_count)
+                for p in (torch.cuda.get_device_properties(d) for d in self.active_devices)
+            }
+            if len(kinds) > 1:
+                raise ValueError(
+                    f"Tensor-parallel attention replication (EXL3_TP_ATTN_REPLICATE / tp_options attn_replicate) "
+                    f"needs active devices of one model, got: {sorted(kinds)}"
+                )
         allocator = TPAllocator(
             components,
             num_tokens = max_chunk_size,

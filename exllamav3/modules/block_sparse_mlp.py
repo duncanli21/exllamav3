@@ -1098,14 +1098,17 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
     def _bc_route_arm(self) -> bool:
         """Whether a decode-sized step of this layer is nothing but its router and the fused decode kernels,
         in which case both run as one call (BC_BlockSparseMLP.run_bszN_routed). Decided at first use, when the
-        router's weights have arrived; the CPU offload state, which can change later, is checked per call"""
+        router's weights have arrived; the CPU offload state, which can change later, is checked per call.
+        Tensor-parallel: a rank that routes for itself (replicated router) takes it on its expert range or
+        channel slice, the kernels masking the other ranks' picks, and reduces the partial sum after"""
         ok = (
             self.bc is not None and self.is_quantized and not self.config.infer_params.no_reconstruct and
             self.routing_gate is not None and self.router_type in ("dots", "std", "std_bias") and
             self.router_pre_norm is None and self.routed_pre_norm is None and self.routed_post_norm is None and
             self.latent_in is None and self.latent_out is None and
-            not self.alt_residual_channel and self.routing_device is None and not self.tp_reduce and
-            self.intermediate_size > 0 and self.num_local_experts == self.num_experts and
+            not self.alt_residual_channel and self.routing_device is None and
+            self.intermediate_size > 0 and
+            (self.num_local_experts == self.num_experts or (self.tp_reduce and self.num_local_experts > 0)) and
             (not self.shared_experts or self.bc_sh_exp)
         )
         if ok:
@@ -1160,6 +1163,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     logits, sel, w = _routing_buffers(cfg, bsz, y.device)
                 self.bc.run_bszN_routed(y, logits, sel, w)
                 out = self.experts_cfg.out_bszn[:bsz].view(eshape)
+                if self.tp_reduce:
+                    self.tp_collect(params["backend"], out, True)
                 return out if out_dtype is None else out.to(out_dtype)
 
         # Eligibility for the fused decode kernels (bsz 1..MAX_BSZN): computed up front so it
@@ -1899,7 +1904,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             self.ups[0].recons_size(),
             self.downs[0].recons_size()
         )
-        use_tp_split = options.get("moe_tensor_split", False)
+        # (EXL3_TP_MOE_TENSOR_SPLIT stands in for the option where the loader is not called directly)
+        use_tp_split = options.get("moe_tensor_split", os.environ.get("EXL3_TP_MOE_TENSOR_SPLIT", "0") != "0")
         tpa = MoETPAllocation(
             module = self,
             tensor_split = use_tp_split,

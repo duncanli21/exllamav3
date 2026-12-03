@@ -9,7 +9,7 @@ from ..constants import PAGE_SIZE
 from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
-from ..model.model_tp_alloc import TPAllocation, tp_add_layer, tp_layer_key
+from ..model.model_tp_alloc import TPAllocation, TPReplicated, tp_add_layer, tp_layer_key, tp_attn_replicated
 from ..util import profile_opt
 import os
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
@@ -268,6 +268,8 @@ class Attention(Module):
         self.multi_kv = None
         self.multi_qg = None
         self.tp_reduce = False
+        # Tensor-parallel rank holding the whole layer (tp_attn_replicated): no output reduction
+        self.tp_replicated = False
         self.dispatch_cache = {}
         self.bc_attn = {}
 
@@ -1345,6 +1347,11 @@ class Attention(Module):
             self.v_proj.recons_size() if self.v_proj else 0,
             self.o_proj.recons_size(),
         )
+        if self.qsa_indexer is None and tp_attn_replicated(options):
+            # Whole on every rank (cache layers included): the head split's storage and overheads in full
+            self.tp_replicated = True
+            return [TPReplicated(self.key, storage, overhead_d + overhead_s, recons)]
+        self.tp_replicated = False
         channel_width = 1
         channels_to_split = self.num_kv_heads
         max_devices = None
@@ -1421,6 +1428,7 @@ class Attention(Module):
                 "use_cu_seqlens": self.use_cu_seqlens,
             },
             "num_kv_heads": self.num_kv_heads,
+            "tp_replicated": self.tp_replicated,
             **{name: _export(getattr(self, name, None)) for name in (
                 "q_norm",
                 "k_norm",
@@ -1465,8 +1473,11 @@ class Attention(Module):
         n_gqa = exported["n_gqa"]
         device = local_context["device"]
         tp_split_norm = exported["kwargs"]["tp_split_norm"]
-        first, last, unit = plan[key]
-        assert unit == "heads"
+        if exported.get("tp_replicated"):
+            first, last = 0, exported["num_kv_heads"]
+        else:
+            first, last, unit = plan[key]
+            assert unit == "heads"
         num_kv_heads = last - first
         num_q_heads = num_kv_heads * n_gqa
 
@@ -1578,7 +1589,8 @@ class Attention(Module):
         # the shard of a cache page into the layout-independent (canonical) page image
         module.tp_kv_first = first
         module.tp_kv_total = exported["num_kv_heads"]
-        if not kwargs.get("skip_reduction"):
+        module.tp_replicated = bool(exported.get("tp_replicated"))
+        if not kwargs.get("skip_reduction") and not module.tp_replicated:
             module.tp_reduce = True
             module.tp_owner = module.tp_single_owner(local_context, key)
 
