@@ -367,6 +367,10 @@ class Inkling2LoopModel(Model):
                         key_down = "experts.{expert_idx}.down_proj",
                         key_gate_up_split = "experts.w13_weight",
                         key_down_split = "experts.w2_weight",
+                        # BF16 releases store the fused expert tensors in checkpoint (out, in) orientation, like
+                        # the per-expert keys; one transpose on load (ftranspose_after_load), not two. The NVFP4
+                        # batch-tensor path dequantizes and transposes itself and ignores this flag.
+                        transpose_fused_weights = False,
                         gate_up_interleaved = True,
                         key_routing_gate = "gate",
                         key_e_score_bias = "gate.bias",
