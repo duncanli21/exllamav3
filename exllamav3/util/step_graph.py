@@ -20,6 +20,8 @@ How a segment is replayed:
   capture and repeated after each replay; the tensors involved live in the graph's pool and are refreshed by it.
 - The extension's own per-module graphs cannot be launched inside a capture (cudaGraphLaunch is not capturable),
   so this mode turns them off (EXL3_GRAPHS=0) and the BC paths run their kernels directly into the step graph.
+- Each device captures on a stream of its own: torch's default capture stream belongs to the device that was
+  current when the first graph was built, and a capture on that stream records nothing of another device's work.
 
 Segments: consecutive modules on one CUDA device among TransformerBlock (MoE not CPU-offloaded), AttnResidual,
 ExpandBlockStates, RMSNorm and the output Linear; at most EXL3_STEP_GRAPH_MAX_ROWS (default 16) rows. A capture
@@ -47,6 +49,7 @@ _VARYING_SCALARS = {"position"}
 
 _recorder = None
 _pools = {}
+_streams = {}
 
 
 class _Recorder:
@@ -267,6 +270,13 @@ def _apply_effects(e: _Entry, params: dict):
             params.pop(k, None)
 
 
+def _capture_stream(dev: torch.device) -> torch.cuda.Stream:
+    s = _streams.get(dev.index)
+    if s is None:
+        s = _streams[dev.index] = torch.cuda.Stream(device = dev)
+    return s
+
+
 def _capture(e: _Entry, x: torch.Tensor, params: dict, i: int, j: int, run_range, key) -> torch.Tensor:
     dev = x.device
     # Static buffers for the recorded per-step inputs, filled for this step, and a dev_cache holding only them for
@@ -300,7 +310,7 @@ def _capture(e: _Entry, x: torch.Tensor, params: dict, i: int, j: int, run_range
         with torch.cuda.device(dev):
             _recorder = rec
             try:
-                with torch.cuda.graph(g, pool = pool, capture_error_mode = "thread_local"):
+                with torch.cuda.graph(g, pool = pool, stream = _capture_stream(dev), capture_error_mode = "thread_local"):
                     out = run_range(e.static_x, params, i, j)
             finally:
                 _recorder = None
