@@ -312,11 +312,20 @@ def mp_model_forward_embedding(
     local_context: dict,
     shared_input: dict,
     params: dict,
+    num_modules: int = 1,
 ):
+    """
+    The target's input embedding on the output rank, for drafters that embed with the target's table: the table,
+    plus the num_modules - 1 modules after it on targets that normalize the embedding (Inkling2's embed_norm). Those
+    take the table's output over to their own device, with params of their own
+    """
     consumer = local_context["inf_consumer"]
-    module = local_context["modules"][0]
+    modules = local_context["modules"]
     x = consumer.recv(shared_input)
-    x = module.forward(x, params)
+    x = modules[0].forward(x, params)
+    p = {}
+    for module in modules[1:num_modules]:
+        x = module.forward(module.prepare_for_device(x, p), p)
     return x
 
 

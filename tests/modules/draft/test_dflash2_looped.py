@@ -229,3 +229,71 @@ def test_before_correction_caps_once_by_the_drafters_rule():
     DFlash2Model.sample_from_state(model, torch.zeros(1, 3, 4), {"dflash2_anchor_ids": torch.tensor([[1]])})
     assert not head.params.get("head_raw_logits")
     assert model.selector.kwargs == {"vocab_size": 6, "scale": 1.0, "softcap": 0.0}
+
+
+@pytest.mark.nogpu
+def test_tp_embedding_runs_the_target_embedding_modules():
+    # Tensor-parallel target: the output rank runs the table, then the embedding norm on its own params
+    from exllamav3.model.model_tp_fn import mp_model_forward_embedding
+    seen = []
+
+    class Table:
+        def forward(self, ids, params):
+            seen.append(("table", params))
+            return ids.unsqueeze(-1).float()
+
+    class Norm:
+        def prepare_for_device(self, x, params):
+            return x
+
+        def forward(self, x, params):
+            seen.append(("norm", params))
+            return x * 10.0
+
+    class Consumer:
+        def recv(self, x):
+            return x
+
+    ctx = {"inf_consumer": Consumer(), "modules": [Table(), Norm(), Norm()]}
+    ids = torch.tensor([[3, 9]])
+    params = {"cache": "draft"}
+    assert mp_model_forward_embedding(ctx, ids, params).tolist() == [[[3.0], [9.0]]]
+    assert mp_model_forward_embedding(ctx, ids, params, 2).tolist() == [[[30.0], [90.0]]]
+    assert seen[-2:] == [("table", params), ("norm", {})]
+
+
+@pytest.mark.nogpu
+def test_tp_target_takes_raw_head_logits_over_the_unpadded_vocabulary():
+    calls = {}
+
+    class Producer:
+        def send(self, x):
+            return x
+
+    def topk(args, top_k, **kwargs):
+        calls.update(args = args, top_k = top_k, **kwargs)
+        return torch.zeros(1, 2, top_k), torch.zeros(1, 2, top_k, dtype = torch.long)
+
+    target = SimpleNamespace(
+        loaded_tp = True, tp_producer = Producer(), tp_dispatch_lm_head_topk = topk,
+        config = SimpleNamespace(vocab_size = 8, unpadded_vocab_size = 6),
+    )
+
+    class Selector:
+        device = torch.device("cpu")
+        top_k = 2
+
+        def walk_candidates(self, hidden, unary, cands, anchor, return_confidence = False):
+            return torch.tensor([[1, 2, 3]]), torch.tensor([[0.0, 45.0, -45.0]]) if return_confidence else None
+
+    model = object.__new__(DFlash2Model)
+    model.config = SimpleNamespace(output_multiplier = 1.0, final_logit_softcapping = 30.0,
+                                   selector_softcap_mode = "after_correction")
+    model.attached_model = lambda: target
+    model.selector = Selector()
+    params = {"dflash2_anchor_ids": torch.tensor([[1]]), "export_draft_conf": True}
+    DFlash2Model.sample_from_state(model, torch.zeros(1, 3, 4), params)
+    assert calls["args"][1] == {"head_raw_logits": True}
+    assert calls["softcap"] == 0.0 and calls["vocab_size"] == 6 and calls["top_k"] == 2
+    expected = torch.tanh(torch.tensor([[0.0, 45.0, -45.0]]) / 30.0) * 30.0
+    torch.testing.assert_close(params["draft_conf"], expected)

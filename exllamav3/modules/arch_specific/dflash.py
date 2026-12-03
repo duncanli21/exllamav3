@@ -130,8 +130,10 @@ class DFlashInputLayer(Module):
             for m in self.attached_model().modules[:self.embed_modules]:
                 x = m.forward(m.prepare_for_device(x, p), p)
         else:
+            # The output rank runs the table and, on targets that normalize it, the embedding norm
             x = self.attached_model().tp_producer.send(x)
-            x = self.attached_model().tp_dispatch_master(mp_model_forward_embedding, (x, params))
+            x = self.attached_model().tp_dispatch_master(
+                mp_model_forward_embedding, (x, params, self.embed_modules))
         if self.input_embedding_scale != 1.0:
             x = x * self.input_embedding_scale
         if self.mask_embedding is not None:

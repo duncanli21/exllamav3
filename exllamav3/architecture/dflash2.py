@@ -337,7 +337,7 @@ class DFlash2Model(Model):
             staged = target.tp_producer.send(state[:, 1:].half())
             unary, cands = target.tp_dispatch_lm_head_topk(
                 (staged, head_params), self.selector.top_k,
-                scale = self.config.output_multiplier, softcap = topk_cap,
+                scale = self.config.output_multiplier, softcap = topk_cap, vocab_size = vocab_size,
             )
             out, confidence = self.selector.walk_candidates(
                 to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,

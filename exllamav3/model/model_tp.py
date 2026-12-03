@@ -464,13 +464,16 @@ class Model_TPMixin:
         return argmax
 
 
-    def tp_dispatch_lm_head_topk(self, args, top_k: int, scale: float = 1.0, softcap: float = 0.0):
+    def tp_dispatch_lm_head_topk(
+        self, args, top_k: int, scale: float = 1.0, softcap: float = 0.0, vocab_size: int | None = None
+    ):
         """
         Per-row top-k over a tensor-parallel sharded LM head, for drafters that need more than the argmax
         (DFlash2's selector walks the top-k candidates). Each shard takes its local top-k, scaled and
         softcapped as the selector would, the k candidates per shard are gathered to the output device
         (k values and k ids per shard, the same small gather as the argmax partials) and merged there to the
-        global top-k. Returns (scores, ids) of shape (..., top_k), unsorted, on the output device.
+        global top-k. Returns (scores, ids) of shape (..., top_k), unsorted, on the output device. Candidates
+        stop at vocab_size (default: the configured vocabulary; a drafter may pass the unpadded one).
 
         Dispatch follows self.active_devices order so the output-device pseudo-worker, if participating,
         runs after the spawned workers have been sent their command.
@@ -481,7 +484,7 @@ class Model_TPMixin:
             a, b, _ = self.plan[device][head_key]
             if b > a:
                 ad[device] = a
-        vocab = self.config.vocab_size
+        vocab = vocab_size or self.config.vocab_size
 
         if len(ad) == 1 and self.tp_output_device in ad:
             return self.tp_worker_dispatch_single(
