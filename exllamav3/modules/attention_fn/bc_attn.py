@@ -373,6 +373,7 @@ class BCAttn:
             )
             self.log_scale = self.log_scale or bool(rb.clip.log_alpha)
         self.slot_widths = {}
+        self.slot_declined = {}
 
     def _pointer_range_32(self) -> bool:
         """Whether the split kernels may assume 32-bit buffer offsets (AMD buffer loads): every
@@ -669,19 +670,27 @@ class BCAttn:
             pool_idx = sbuf("bca_qsa_pool_idx", R, kp_pool, dtype = torch.int32)
             indices = sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
 
-            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
-                {"q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
-                 "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
-                 "T": "i32", "R": "i32", "q_pos0": "i32",
-                 "bound_max": "i32", "block_table": "*i32:16", "num_pages_per_row": "i32"}
-                | {n: "constexpr" for n in (
-                    "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
-                    "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
-                dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
-                     S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                     BLOCK_N = 128, SEQ = q_len, MULTIROW = 0, EPP = PAGE_SIZE // cr,
-                     DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
-            fewq_gy = s_max // 128
+            # Key tile ladder: at BLOCK_N 128 the scoring kernel's FMA-lowered dot (sm_75, Triton 3.5) needs more than
+            # the 64 KB of shared memory Turing grants; the grid follows the tile (s_max is a multiple of 128)
+            for block_n in (128, 64, 32):
+                try:
+                    k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
+                        {"q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
+                         "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
+                         "T": "i32", "R": "i32", "q_pos0": "i32",
+                         "bound_max": "i32", "block_table": "*i32:16", "num_pages_per_row": "i32"}
+                        | {n: "constexpr" for n in (
+                            "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
+                            "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
+                        dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
+                             S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
+                             BLOCK_N = block_n, SEQ = q_len, MULTIROW = 0, EPP = PAGE_SIZE // cr,
+                             DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
+                    break
+                except BCKernelTooLarge:
+                    if block_n == 32:
+                        raise
+            fewq_gy = s_max // block_n
 
             k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
                 {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": "i32"}
@@ -780,13 +789,19 @@ class BCAttn:
         # position source, block-table pointer/width, split configuration -- is a runtime
         # argument patched into the graph
         skey = (tuple(inv_freq.shape) if inv_freq is not None else None, causal)
-        if self.slot_widths.get((bsz, q_len, regime), ...) != skey:
+        slot = (bsz, q_len, regime)
+        if self.slot_widths.get(slot, ...) != skey:
+            # A slot whose kernels do not fit the device stays declined: configuring it again would recompile them
+            # (and refill the slot's statics) on every step
+            if self.slot_declined.get(slot, ...) == skey:
+                return None
             try:
                 self._configure(bsz, q_len, causal, regime)
             except BCKernelTooLarge as e:
                 trace_step(self.module, str(e))
+                self.slot_declined[slot] = skey
                 return None   # eager path sizes its own tiles
-            self.slot_widths[(bsz, q_len, regime)] = skey
+            self.slot_widths[slot] = skey
         # The decode kernels are compiled with 16-byte divisibility on their pointers (vectorized
         # loads); the block table is the only one bound per call rather than a whole static, and
         # the generator uploads it fresh each step. A caller passing a row slice of a device
