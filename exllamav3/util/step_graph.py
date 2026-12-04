@@ -29,10 +29,10 @@ How a segment is replayed:
 - Each device captures on a stream of its own: torch's default capture stream belongs to the device that was
   current when the first graph was built, and a capture on that stream records nothing of another device's work.
 
-Segments: consecutive modules on one CUDA device among TransformerBlock (MoE not CPU-offloaded), AttnResidual,
-ExpandBlockStates, RMSNorm, the output Linear and the DFlash2 drafter's blocks; at most EXL3_STEP_GRAPH_MAX_ROWS
-(default 16) rows. A capture
-that fails (a host sync or a pageable upload inside the segment) marks that key eager for good.
+Segments: consecutive modules on one CUDA device among TransformerBlock (MoE not CPU-offloaded, no QSA attention),
+AttnResidual, ExpandBlockStates, RMSNorm, the output Linear and the DFlash2 drafter's blocks; at most
+EXL3_STEP_GRAPH_MAX_ROWS (default 16) rows. A capture that fails (a host sync or a pageable upload inside the segment)
+marks that key eager for good.
 """
 from __future__ import annotations
 import os
@@ -127,7 +127,13 @@ def _capturable(module) -> bool:
     name = type(module).__name__
     if name == "TransformerBlock":
         mlp = getattr(module, "mlp", None)
-        return not (mlp is not None and (getattr(mlp, "cpu_offload", False) or getattr(mlp, "cpu_split_first", None) is not None))
+        if mlp is not None and (getattr(mlp, "cpu_offload", False) or getattr(mlp, "cpu_split_first", None) is not None):
+            return False
+        # QSA attention (Qwen4): the sparse regime's scan width, query position and the dense/sparse switch are host
+        # scalars of the step (BC_Attention.step), baked into the kernels when they run inside a step capture
+        # (EXL3_GRAPHS=0) and in no graph key, so replays would attend with a stale selection. Those blocks run
+        # eagerly between the captured segments
+        return getattr(getattr(module, "attn", None), "qsa_indexer", None) is None
     if name == "Linear":
         return bool(module.caps.get("logits_output"))
     # (DFlash2Block: the DFlash2 drafter's layers; DFlash2Selector is an identity in the module walk)
