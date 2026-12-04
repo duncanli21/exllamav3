@@ -31,6 +31,7 @@ import threading
 from collections import deque
 from ..tokenizer import MMEmbedding
 from ..util import profile_opt
+from ..util import round_timing
 
 # Test hook: True forces the per-position serial speculative-window readback instead of the batched
 # (launch-all-samplers, one pinned stage, one synchronize) path
@@ -846,6 +847,8 @@ class Generator:
         if self.sparse_head is not None and draft_window > 0:
             self._sparse_flag = self.sparse_head.round_flag()
             round_start = time.perf_counter()
+        rt = round_timing.timer if self.dflash_draft and draft_window > 0 else None
+        if rt: rt.start()
         if self.draft_model and draft_window > 0:
             if self.dflash_draft:
                 draft_tokens = self.iterate_draftmodel_dflash_gen(results, draft_window)
@@ -872,6 +875,9 @@ class Generator:
             )
 
         self.iterate_gen(results, draft_tokens)
+        if rt:
+            if draft_tokens is not None: rt.end()
+            else: rt.discard()
         if not self.active_jobs and self.draft_model and self.mtp_draft:
             # No draft follows the last verify: let the workers nap
             set_moe_cpu_hot(self.model.config, text = False, draft = False)
@@ -1495,10 +1501,13 @@ class Generator:
         if self.draft_calibrator is not None:
             params["export_draft_conf"] = True
         params["sparse_head"] = self._sparse_flag
+        rt = round_timing.timer
+        if rt: rt.mark("d_stage")
         out_state = self.draft_model.forward(
             input_ids = batch_ids,
             params = params,
         )
+        if rt: rt.mark("d_fwd")
         # A DFlash (v1) drafter always runs its whole block, but the round uses the first window + 1 positions: the
         # target's head (262K vocab on Gemma 4) only runs on those. DFlash2 samples along its selector over the whole
         # block, and a confidence head reads every position
@@ -1508,6 +1517,7 @@ class Generator:
         ):
             out_state = out_state[:, :window + 1].contiguous()
         new_ids = self.draft_model.sample_from_state(out_state, params)
+        if rt: rt.mark("d_head")
 
         # Draft models with a confidence head cap the usable draft length per round;
         # 0 means no draft position cleared the threshold, so skip drafting entirely
@@ -1540,6 +1550,7 @@ class Generator:
             window = w_used
 
         self.draft_ids_pinned[:batch_size, :window].copy_(new_ids[:batch_size, :window])
+        if rt: rt.mark("d_ids")
         return self.draft_ids_pinned[:, :window]
 
 
@@ -1897,10 +1908,13 @@ class Generator:
             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
+        rt = round_timing.timer
+        if rt: rt.mark("v_stage")
         batch_logits = self.model.forward(
             input_ids = batch_ids,
             params = params,
         )
+        if rt: rt.mark("v_launch")
 
         # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
         # references to recurrent state objects past this iteration.
@@ -2054,7 +2068,9 @@ class Generator:
                     staged.append((sampled, False))
                 staged_jobs[id(job)] = (staged, rng_state)
             # Also with nothing staged: the serial walk below waits for this pass anyway
+            if rt: rt.mark("v_samplers")
             self._sync_verify_pass(batch_logits.device)
+            if rt: rt.mark("v_wait")
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                 if a == b: continue
                 job_logits = batch_logits[a:b, :, :]
@@ -2236,6 +2252,7 @@ class Generator:
         # Accept new target_hidden if DFlash. DFlash draft models can update their cache from target-model hidden
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
         if self.dflash_draft:
+            if rt: rt.mark("v_accept")
             update_params = {
                 "block_table": block_index,
                 "cache_seqlens": p_cache_seqlens,
@@ -2254,6 +2271,7 @@ class Generator:
                 lengths = lengths,
                 params = update_params,
             )
+            if rt: rt.mark("kv_upd")
 
         # Accept new target_hidden if MTP. MTP draft models can update their cache from target-model hidden
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
