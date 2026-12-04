@@ -52,6 +52,13 @@ WARMUP = int(os.environ.get("EXL3_STEP_GRAPH_WARMUP", "2"))
 MAX_ROWS = int(os.environ.get("EXL3_STEP_GRAPH_MAX_ROWS", "16"))
 MAX_GRAPHS = int(os.environ.get("EXL3_STEP_GRAPH_MAX", "8"))       # per segment, least recently used dropped
 _verbose = os.environ.get("EXL3_STEP_GRAPH_VERBOSE", "0") != "0"
+# EXL3_STEP_GRAPH_ANY_SLOTS=1: key the graphs by the number of recurrent states only, not by their cache slots. For
+# models whose captured modules address recurrent state through the slot tensors alone (recurrent_slots*, recorded
+# step inputs refilled per replay: Qwen4's GDN, QSA, MoE and hyper-connection blocks; the n-gram layer reads slots on
+# the host but is never captured). Without it every new combination of batch slots (agents joining and leaving)
+# costs fresh warmups and captures. Not for models whose captured blocks read rs.slot on the host (Inkling's
+# sliding / short-conv layers, DeepSeek-V4)
+_any_slots = os.environ.get("EXL3_STEP_GRAPH_ANY_SLOTS", "0") == "1"
 
 # Scalar params that vary per step without reaching a captured kernel: the position scalar when the forward
 # carries position tensors (query positions and rope read those)
@@ -236,7 +243,7 @@ def _sig(v):
         return ("S", frozenset(v))
     if isinstance(v, (list, tuple)):
         if v and all(hasattr(e, "slot") for e in v):
-            return ("RS", tuple(e.slot for e in v))
+            return ("RS", len(v)) if _any_slots else ("RS", tuple(e.slot for e in v))
         return ("L", tuple(_sig(e) for e in v))
     return ("O", id(v))
 

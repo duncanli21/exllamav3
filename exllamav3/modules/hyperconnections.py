@@ -28,6 +28,17 @@ _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
 _hc_fold = HC_FOLD
 _HC_FOLD_MAX_R = HC_FOLD_MAX_R
 
+# EXL3_GR_DECODE_MAX_R: GatedResidual row counts that take ext.gr_mix (the fused decode pair up to 8 rows, its
+# per-row two-kernel form above that) instead of the prefill path. Where the tiled int8 path is unavailable (sm_75)
+# the prefill path is a ~10-op cuBLAS/torch chain per site, so batched decode and MTP verify past 8 rows (bsz 3+
+# with 3 drafts) pay ~800 launches per forward; 32 keeps them on gr_mix. Rows past 8 then round differently from
+# the default (fp32 dots instead of fp16 GEMMs), so greedy hashes of those shapes change once
+_gr_decode_max_r = int(os.environ.get("EXL3_GR_DECODE_MAX_R", "8"))
+# EXL3_GR_DROP_UP=1: release the checkpoint-layout up table on CUDA devices without the tiled path too (sm_75: one
+# 4 MiB copy per site, ~0.33 GiB per GPU on Qwen4, replicated on every TP rank); the cuBLAS path rebuilds it from
+# the repacked copy per call (identical values and layout, so identical results)
+_gr_drop_up = os.environ.get("EXL3_GR_DROP_UP", "0") == "1"
+
 
 def hc_flush(params: dict):
     """Run a deferred HyperConnection/GatedResidual apply_ (held in params["hc_pending"]) before
@@ -455,7 +466,7 @@ class GatedResidual(Module):
     {key}.input_mix_weight_up.weight and, for the site form, {key}.block_inject_weight.weight.
     """
 
-    FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
+    FUSED_MAX_R = _gr_decode_max_r  # rows through ext.gr_mix; beyond this the tiled/Triton prefill path
     DECODE_FOLD_MAX_R = 2       # decode row counts where folding hc_apply into gr_mix beats the separate launch
 
     def __init__(
@@ -541,9 +552,10 @@ class GatedResidual(Module):
         # up repacked (H, D/4, rank, 4) so the fused kernel's rank loop reads lane-contiguous
         self.upx_h = self.up_h.view(H, Dh // 4, 4, self.rank) \
             .permute(0, 1, 3, 2).contiguous()
-        if self.tiled and not keep_source_weights:
+        if not keep_source_weights and (self.tiled or (_gr_drop_up and dev.type == "cuda")):
             # Every inference consumer reads proj_h directly or the repacked up (the tiled path
-            # derives its int8 tables per call, _tiled_tables): release the checkpoint-layout up
+            # derives its int8 tables per call, _tiled_tables; the cuBLAS path rebuilds up, _up_table):
+            # release the checkpoint-layout up
             self.up_h = None
 
     @override
@@ -578,6 +590,13 @@ class GatedResidual(Module):
         assert self.up_h is not None, \
             f"GatedResidual {self.key}: {what} needs the fp16 source weights, released after load " \
             f"(load with keep_source_weights = True, as conversion does)"
+
+    def _up_table(self) -> torch.Tensor:
+        """up in its checkpoint orientation (H * D, rank): the resident copy, or rebuilt from the repacked one"""
+        if self.up_h is not None:
+            return self.up_h
+        H, Dh = self.hc_mult, self.hidden_size
+        return self.upx_h.permute(0, 1, 3, 2).reshape(H * Dh, self.rank)
 
     def _mix_ref(self, streams: torch.Tensor):
         """fp32 torch reference of the mix (the parity tests' ground truth): returns
@@ -767,7 +786,7 @@ class GatedResidual(Module):
                     ws((2, R, self.rank), torch.int8), ws((R, self.rank // 64), torch.float), post, mixed
                 )
             else:
-                self._require_source_weights("the cuBLAS path")
+                up = self._up_table()
                 post = torch.empty((R, H), dtype = torch.float, device = dev) \
                     if self.use_combine else None
                 normed = torch.empty((R * H, Dh), dtype = torch.half, device = dev)
@@ -777,7 +796,7 @@ class GatedResidual(Module):
                 t = F.silu(dm[:, : self.rank] / H)
                 if self.use_combine:
                     post.copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
-                g = torch.matmul(t, self.up_h.t())                             # (R, H * Dh)
+                g = torch.matmul(t, up.t())                                    # (R, H * Dh)
                 mixed = (torch.sigmoid(g.float()).view(R, H, Dh)
                          * normed.float().view(R, H, Dh)).mean(dim = -2).half()
         return post, mixed
