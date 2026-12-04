@@ -931,7 +931,9 @@ Enable GPU/CPU handoff profiling, for debug purposes.
 ### `EXL3_EXPANDABLE_SEGMENTS` (default: `1`)
 
 Use expandable segments for all Torch allocations. Opt out with a value of 0 or by explicitly
-setting `PYTORCH_CUDA_ALLOC_CONF`.
+setting `PYTORCH_CUDA_ALLOC_CONF`. With expandable segments, `torch.cuda.empty_cache()` only waits
+for the calling thread's current device before unmapping freed memory (pytorch/pytorch#196258), so
+`util.memory.free_mem()` synchronizes every device that holds cached memory before emptying the cache.
 
 ### `EXL3_LOAD_ARENA` (default: `1`)
 

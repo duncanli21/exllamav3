@@ -99,9 +99,18 @@ class gc_paused:
         return False
 
 
-# Free unused VRAM
+# Free unused VRAM. With expandable segments (the default, see exllamav3/__init__.py), empty_cache() unmaps a
+# freed default-stream segment after synchronizing the null stream of the CALLING thread's current device, not
+# the segment's own device (pytorch/pytorch#196258, unfixed in torch 2.9). Work still queued on any other device
+# that reads a freed block then faults (an illegal memory access): conversion frees the 926 MB staging tensor of a
+# transposed head load while the transpose copy is still running on the last replica's device. Drain every
+# device that holds cached memory first; when nothing is queued the synchronize costs nothing
 def free_mem():
     gc.collect()
+    if torch.cuda.is_initialized():
+        for d in range(torch.cuda.device_count()):
+            if torch.cuda.memory_reserved(d):
+                torch.cuda.synchronize(d)
     torch.cuda.empty_cache()
 
 
