@@ -10,7 +10,7 @@ from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
 from ..util.turing import sliced_gemv_sk
-from ..model.model_tp_alloc import TPAllocation, TPReplicated, tp_add_layer, tp_layer_key, tp_attn_replicated
+from ..model.model_tp_alloc import TPAllocation, TPReplicated, tp_add_layer, tp_layer_key, tp_attn_replicated, tp_state_storage
 from ..util import profile_opt, step_graph
 import os
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
@@ -1341,7 +1341,7 @@ class Attention(Module):
         for cl in self.cache_layers:
             storage += cl.storage_size()
         for rl in self.recurrent_layers:
-            storage += rl.storage_size()
+            storage += tp_state_storage(rl)
         overhead_d = 0
         overhead_d += self.hidden_size * (self.out_dtype or torch.half).itemsize
         overhead_s = 0

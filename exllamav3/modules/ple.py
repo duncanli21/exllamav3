@@ -11,7 +11,7 @@ from .ngram_embedding import NGramEmbedding
 from .row_table import PREFETCH_MIN_TOKENS
 from .hyperconnections import hc_flush
 from ..ext import exllamav3_ext as ext
-from ..model.model_tp_alloc import TPAllocation
+from ..model.model_tp_alloc import TPAllocation, tp_state_storage
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 from ..model.config import Config
 from ..util.tensor import get_for_device
@@ -413,7 +413,7 @@ class PLELayer(Module):
         if self.conv_kernel_size:
             storage += sum(stc.get_tensor_sizes(f"{self.key}.conv1d"))
         for rl in self.recurrent_layers:
-            storage += rl.storage_size()
+            storage += tp_state_storage(rl)
         hc_hidden = self.hc_mult * self.hidden_size
         overhead = (2 * hc_hidden * torch.float.itemsize + hc_hidden * torch.half.itemsize
                     + self.ple_embed_dim * torch.half.itemsize)

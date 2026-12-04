@@ -35,6 +35,24 @@ def tp_add_layer(lookup: dict, cache_id: int, layer):
     lookup[tp_layer_key(cache_id, instance)] = layer
 
 
+# EXL3_TP_SPLIT_STATE_SLOTS=N: count a recurrent-state layer's storage in the tensor-parallel split as if the cache
+# held N sequence slots. The states scale with the cache's max_batch_size and take part in the memory ratios the
+# split is planned from, so a different max_batch_size moves the split itself (Qwen4 at 10.4 + 10.4 GiB: layer 17's
+# experts 128/128 at 1 slot, 129/127 at 4; the lm_head cut by 128 columns), and with it the rounding of every
+# reduction that crosses the moved channels. A fixed N plans the same split for every batch size (N = 1: the split
+# of a single-sequence cache); the states themselves are sized as before
+_tp_state_slots = int(os.environ.get("EXL3_TP_SPLIT_STATE_SLOTS", "0") or "0")
+
+
+def tp_state_storage(layer) -> int:
+    """Storage a recurrent-state layer counts with in the tensor-parallel split (see EXL3_TP_SPLIT_STATE_SLOTS)"""
+    s = layer.storage_size()
+    mbs = getattr(layer, "max_batch_size", None)
+    if _tp_state_slots > 0 and mbs:
+        s = s * _tp_state_slots // mbs
+    return s
+
+
 class TPAllocation:
 
     def __init__(

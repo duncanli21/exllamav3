@@ -5,7 +5,7 @@ import torch
 import os
 import torch.nn.functional as F
 from ..model.config import Config
-from ..model.model_tp_alloc import TPAllocation
+from ..model.model_tp_alloc import TPAllocation, tp_state_storage
 from .module import Module
 from .linear import Linear
 from .quant import LinearFP16, LinearFP16Packed
@@ -765,7 +765,7 @@ class DSV4Attention(Module):
             if comp is not None:
                 storage_dev += sum(l.storage_size() for l in (comp.wkv, comp.wgate) if l is not None)
         for rl in self.recurrent_layers:
-            storage_dev += rl.storage_size()
+            storage_dev += tp_state_storage(rl)
         for cl in self.cache_layers:
             storage_dev += cl.storage_size()
         overhead_d = self.hidden_size * (self.out_dtype or torch.half).itemsize

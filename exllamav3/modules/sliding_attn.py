@@ -20,7 +20,7 @@ from ..cache.recurrent import (
     mp_cache_recurrent_clear,
     new_checkpoint_handle,
 )
-from ..model.model_tp_alloc import TPAllocation, TPReplicated, tp_add_layer, tp_layer_key, tp_attn_replicated
+from ..model.model_tp_alloc import TPAllocation, TPReplicated, tp_add_layer, tp_layer_key, tp_attn_replicated, tp_state_storage
 from ..util import profile_opt
 from ..util import step_graph
 from ..cache.recurrent import host_copy
@@ -1408,7 +1408,7 @@ class SlidingAttention(Module):
         if self.rel_bias is not None:
             storage += self.rel_bias.proj.storage_size()
         for rl in self.recurrent_layers:
-            storage += rl.storage_size()
+            storage += tp_state_storage(rl)
         overhead_d = 0
         overhead_d += self.hidden_size * (self.out_dtype or torch.half).itemsize
         overhead_s = 0

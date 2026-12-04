@@ -7,7 +7,7 @@ from ..util.tensor import get_for_device, to2
 from . import Module, Linear
 from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
-from ..model.model_tp_alloc import TPAllocation
+from ..model.model_tp_alloc import TPAllocation, tp_state_storage
 from .gated_rmsnorm import GatedRMSNorm
 from ..cache import Cache
 from ..util.tensor import g_tensor_cache
@@ -1518,7 +1518,7 @@ class GatedDeltaNet(Module):
             storage_dev = 0
         storage = sum(p.storage_size() for p in split_projs)
         for cl in self.recurrent_layers:
-            storage += cl.storage_size()
+            storage += tp_state_storage(cl)
         overhead_d = 0
         overhead_d += self.hidden_size * (self.out_dtype or torch.half).itemsize
         overhead_s = 0

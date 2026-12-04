@@ -5,7 +5,7 @@ from ..model.config import Config
 from ..util.tensor import get_for_device, buffered_arange, to2, g_tensor_cache
 from . import Module, Linear
 from ..ext import exllamav3_ext as ext
-from ..model.model_tp_alloc import TPAllocation
+from ..model.model_tp_alloc import TPAllocation, tp_state_storage
 from .gated_rmsnorm import GatedRMSNorm
 from .gated_delta_net import GDNLayerState
 from .gated_delta_net_fn import causal_conv1d_update
@@ -579,7 +579,7 @@ class Mamba2(Module):
         storage += self.in_proj.storage_size()
         storage += self.o_proj.storage_size()
         for cl in self.recurrent_layers:
-            storage += cl.storage_size()
+            storage += tp_state_storage(cl)
         overhead_d = 0
         overhead_d += self.hidden_size * (self.out_dtype or torch.half).itemsize
         overhead_s = 0
