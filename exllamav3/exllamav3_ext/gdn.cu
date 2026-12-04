@@ -1009,12 +1009,13 @@ void scan_replay_kernel_128
 
 // sm_75 variant of cuda_recurrent_gated_delta_rule_kernel_128 (V_SPLIT 4, per-head decay): one 128-thread block per
 // (sequence, v-head, 32-column chunk), thread (v, bt) keeping rows bt * 32 .. + 31 of state column v in registers for
-// the whole call. The state is read once and written once per step (history) or once at the end, instead of read
-// twice and written once per step by 128 of 512 threads. Same arithmetic in the same order as the generic kernel,
-// so outputs and states match it bit for bit. Same parameters, so graph patching (state = 3, slots = 12) holds.
-// State in fp32 only: the launcher appends the state element type T, and the branch below runs this kernel
-// only when !state_half. slots_in is unused (no lazy history here) but part of the shared parameter list.
-template <bool save_history, typename T>
+// the whole call. The state is read once and written once at the end, instead of read twice and written once per step
+// by 128 of 512 threads. Same arithmetic in the same order as the generic kernel, so outputs and states match it bit
+// for bit. Same parameters, so graph patching (state = 3, slots = 12, slots_in = 15) holds.
+// State elements T (fp32, or fp16 for a half-size pool) convert on the one load and the one store, as in the generic
+// kernel. spec: a speculative pass (SCAN_SPEC), which reads the base state from row slots_in[bi] and
+// leaves the advanced state in the scratch row slots[bi]
+template <bool spec, typename T>
 __global__ __launch_bounds__(128)
 void cuda_recurrent_gated_delta_rule_kernel_128r
 (
@@ -1051,7 +1052,7 @@ void cuda_recurrent_gated_delta_rule_kernel_128r
     g +=                (size_t) bi * seqlen * (group * num_k_heads);
     beta +=             bi * seqlen * (group * num_k_heads);
     const int state_slot = slots ? slots[bi] : bi;
-    float* slot_state = (float*) recurrent_state + (size_t) state_slot * slot_size;
+    T* slot_state = (T*) recurrent_state + (size_t) state_slot * slot_size;
     core_attn_out +=    bi * seqlen * num_v_heads * HEAD_DIM;
 
     const int lane = threadIdx.x;               // column within the chunk
@@ -1070,9 +1071,9 @@ void cuda_recurrent_gated_delta_rule_kernel_128r
 
     float st[BTS];
     {
-        const float* rs = slot_state + col_off;
+        const T* rs = (spec ? (T*) recurrent_state + (size_t) slots_in[bi] * slot_size : slot_state) + col_off;
         #pragma unroll
-        for (int r = 0; r < BTS; ++r) st[r] = rs[r * HEAD_DIM];
+        for (int r = 0; r < BTS; ++r) st[r] = state_ld<T>(rs + r * HEAD_DIM);
     }
 
     for (int s = 0; s < seqlen; ++s)
@@ -1134,13 +1135,6 @@ void cuda_recurrent_gated_delta_rule_kernel_128r
             st[r] = state;
             v_out = v_out + sq[r] * state;
         }
-        if constexpr (save_history)
-        {
-            // Step s leaves its state in history slot s + 1, the last step in slot 0 (as the generic kernel)
-            float* rs_w = (s == seqlen - 1 ? slot_state : slot_state + (size_t) (s + 1) * state_size) + col_off;
-            #pragma unroll
-            for (int r = 0; r < BTS; ++r) rs_w[r * HEAD_DIM] = st[r];
-        }
         sh_dot2[bt][lane] = v_out;
         __syncthreads();
 
@@ -1158,11 +1152,10 @@ void cuda_recurrent_gated_delta_rule_kernel_128r
         core_attn_out +=    num_v_heads * HEAD_DIM;
     }
 
-    if constexpr (!save_history)
     {
-        float* rs_w = slot_state + col_off;
+        T* rs_w = slot_state + col_off;
         #pragma unroll
-        for (int r = 0; r < BTS; ++r) rs_w[r * HEAD_DIM] = st[r];
+        for (int r = 0; r < BTS; ++r) state_st<T>(rs_w + r * HEAD_DIM, st[r]);
     }
 }
 
@@ -1330,7 +1323,7 @@ void cuda_recurrent_gated_delta_rule_gr
         else            LAUNCH_RULE_T(float, K, __VA_ARGS__)                              \
     }
 
-    if (!channelwise && !state_half && k_head_dim == 128 && v_head_dim == 128 && v_split == 4 &&
+    if (!channelwise && k_head_dim == 128 && v_head_dim == 128 && v_split == 4 &&
         gdn_rec75_enabled(mixed_qkv.get_device()))
     {
         threads = dim3(32, SUBK);
