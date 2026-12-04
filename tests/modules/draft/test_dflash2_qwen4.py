@@ -120,3 +120,21 @@ def test_block_exports_its_attention_input_as_a_copy():
     for s, e in zip(states, expected):
         assert s.data_ptr() != ws.data_ptr()
         torch.testing.assert_close(s, e)
+
+
+@pytest.mark.nogpu
+def test_any_slots_keeps_the_slots_of_sliding_window_rings(monkeypatch):
+    # The drafter's SWA rings are addressed through a block table built from rs.slot on the host: a step graph
+    # captured for one slot must not replay for another, even with EXL3_STEP_GRAPH_ANY_SLOTS (which the Qwen4
+    # target's GDN/QSA states allow)
+    from exllamav3.util import step_graph
+    from exllamav3.modules.sliding_attn import SWAState
+    monkeypatch.setattr(step_graph, "_any_slots", True)
+    gdn = [SimpleNamespace(slot = 3)]
+    assert step_graph._sig(gdn) == step_graph._sig([SimpleNamespace(slot = 5)]) == ("RS", 1)
+    ring = object.__new__(SWAState)
+    ring.slot = 3
+    other = object.__new__(SWAState)
+    other.slot = 5
+    assert step_graph._sig([ring]) == ("RS", (3,))
+    assert step_graph._sig([ring]) != step_graph._sig([other])

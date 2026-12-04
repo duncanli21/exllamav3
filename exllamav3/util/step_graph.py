@@ -56,8 +56,10 @@ _verbose = os.environ.get("EXL3_STEP_GRAPH_VERBOSE", "0") != "0"
 # models whose captured modules address recurrent state through the slot tensors alone (recurrent_slots*, recorded
 # step inputs refilled per replay: Qwen4's GDN, QSA, MoE and hyper-connection blocks; the n-gram layer reads slots on
 # the host but is never captured). Without it every new combination of batch slots (agents joining and leaving)
-# costs fresh warmups and captures. Not for models whose captured blocks read rs.slot on the host (Inkling's
-# sliding / short-conv layers, DeepSeek-V4)
+# costs fresh warmups and captures. States whose captured modules read rs.slot on the host declare host_slot = True
+# and keep their slots in the key regardless (sliding-window rings: Inkling's layers and the DFlash2 drafter, which
+# runs next to a Qwen4 target in the same process); otherwise not for models whose captured blocks read rs.slot on
+# the host (Inkling's short-conv layers, DeepSeek-V4)
 _any_slots = os.environ.get("EXL3_STEP_GRAPH_ANY_SLOTS", "0") == "1"
 
 # Scalar params that vary per step without reaching a captured kernel: the position scalar when the forward
@@ -243,7 +245,9 @@ def _sig(v):
         return ("S", frozenset(v))
     if isinstance(v, (list, tuple)):
         if v and all(hasattr(e, "slot") for e in v):
-            return ("RS", len(v)) if _any_slots else ("RS", tuple(e.slot for e in v))
+            if _any_slots and not any(getattr(e, "host_slot", False) for e in v):
+                return ("RS", len(v))
+            return ("RS", tuple(e.slot for e in v))
         return ("L", tuple(_sig(e) for e in v))
     return ("O", id(v))
 

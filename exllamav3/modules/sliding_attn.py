@@ -38,6 +38,9 @@ class SWAExportedState:
     (the pseudo worker for the output device shares the parent's address space)"""
 
     exported = True
+    # Captured decode steps address the ring through a block table built from the slot on the host (step graphs
+    # key on the slots even under EXL3_STEP_GRAPH_ANY_SLOTS)
+    host_slot = True
 
     def __init__(self, cache: int, slot: int, position: int, window_beg: int):
         self.cache = cache
@@ -55,6 +58,7 @@ def _clear_wshift(params: dict):
 class SWAState:
 
     exported = False
+    host_slot = True    # see SWAExportedState
 
     # The state ring stores at least one page of history before the attention window at all times (kv_state_size
     # rounds window + overprocessing up to whole pages), so in-place rollback of at least this many tokens is
