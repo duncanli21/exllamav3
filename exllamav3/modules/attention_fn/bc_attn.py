@@ -758,7 +758,8 @@ class BCAttn:
             wts, scores, pool_idx, indices,
             k_fewq, k_expand, k_sp_split, k_sp_combine,
             fewq_gy, splits, split_len, programs,
-            seq_state,
+            # (only when set: an extension without device-scalar slots has no such argument)
+            **({"seq_state": seq_state} if seq_state is not None else {}),
         )
 
     def step(
