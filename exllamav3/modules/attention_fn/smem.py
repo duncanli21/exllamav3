@@ -64,13 +64,17 @@ def smem_limit(device) -> int:
     return lim
 
 
-def pick_config(device, name: str, key, candidates, probe):
+def pick_config(device, name: str, key, candidates, probe, floor = None):
     """First config in `candidates` whose compiled kernel fits the device's shared memory.
 
     probe(cfg) compiles the kernel for that config without launching it and returns the
     footprint in bytes (see shared_bytes). `key` must cover every launch constant the footprint
     depends on; the pick is cached per (device architecture, limit, name, key). Raises
     NoFittingConfig when no candidate fits (also cached).
+
+    floor(cfg), when given, is a cheap lower bound of the footprint (see fma_dot_smem): candidates
+    whose floor already exceeds the limit are skipped without a compile, so only the pick (and
+    any candidate the floor underestimates) pays the probe.
     """
     idx = _dev_index(device)
     limit = smem_limit(idx)
@@ -82,6 +86,13 @@ def pick_config(device, name: str, key, candidates, probe):
         return cfg
     need = None
     for cand in candidates:
+        if floor is not None:
+            lb = floor(cand)
+            if lb > limit:
+                if _debug:
+                    print(f" -- smem: {name} {key} config {cand}: >= {lb} B (skipped, over {limit} B)", flush = True)
+                need = lb if need is None else min(need, lb)
+                continue
         need = probe(cand)
         if _debug:
             print(f" -- smem: {name} {key} config {cand}: {need} B ({'fits' if need <= limit else 'over'} {limit} B)", flush = True)
@@ -93,6 +104,17 @@ def pick_config(device, name: str, key, candidates, probe):
         f"{name}: no tile configuration fits the device's {limit} B of dynamic shared memory "
         f"(the smallest candidate needs {need} B)"
     )
+
+
+def fma_dot_smem(device, *dots) -> int:
+    """Lower bound of a Triton kernel's shared memory where tl.dot lowers to FMA (CUDA below sm_80:
+    Triton 3.x has no tensor-core dot there), 0 elsewhere. Each dot's operands are converted to
+    fp32 dot-operand layouts through shared memory, both at once, so a kernel needs at least
+    4 * (M * K + K * N) bytes for its largest dot; dots are (M, N, K). Matches the compiled
+    footprint of the paged prefill kernels on sm_75 (e.g. 64x128 tile at head_dim 128: 98304 B)."""
+    if torch.version.hip or device_capability(device) >= (8, 0):
+        return 0
+    return max(4 * (m * k + k * n) for m, n, k in dots)
 
 
 def shared_bytes(kernel, args, **kwargs) -> int:

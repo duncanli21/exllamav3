@@ -121,6 +121,12 @@ def fa75_prefill(device) -> bool:
     return _sm75_switch("EXL3_FA75", device)
 
 
+def sm75_rel_prefill(device) -> bool:
+    """Factored relative-bias prefill without a window (Inkling's full-attention layers) on cutlass FMHA instead
+    of the Triton kernels, which have no tensor-core dot on sm_75 (sm_75 default; EXL3_SM75_REL_PREFILL)"""
+    return _sm75_switch("EXL3_SM75_REL_PREFILL", device)
+
+
 def qc_prefill_two_pass_min_q(device) -> int:
     """Query length from which quantized-cache prefill stages the window as fp16 (triton_paged.py):
     EXL3_QC_PF_TWO_PASS_MIN_Q, else 9 where the window path takes every prefill chunk, else 256"""
