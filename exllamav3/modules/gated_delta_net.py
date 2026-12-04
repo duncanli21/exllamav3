@@ -37,7 +37,7 @@ from ..cache.recurrent import (
     mp_cache_recurrent_clear,
     new_checkpoint_handle,
 )
-from ..util import profile_opt
+from ..util import profile_opt, step_graph
 from .attention_fn.bc_attn import MAX_BSZ as _BC_MAX_BSZ, MAX_QLEN as _BC_MAX_QLEN, decode_slot_ok as _bc_slot_ok
 from ..cache.recurrent import host_copy
 
@@ -383,7 +383,7 @@ class GDNLayerState:
         assert seqlen <= self.max_history + 1 and bsz <= self.max_batch_size, \
             f"speculative pass of {seqlen} tokens x {bsz} rows exceeds the cache's max_history {self.max_history} / max_batch_size {self.max_batch_size}"
         n = bsz * seqlen
-        self.spec_shape = (bsz, seqlen, 1)
+        self._record_spec_shape((bsz, seqlen, 1))
         return (
             self.spec_conv[:n].view(bsz, seqlen, -1),
             self.spec_beta[:n].view(bsz, seqlen, -1),
@@ -402,12 +402,22 @@ class GDNLayerState:
             assert self.spec_shape == (bsz, step, bsz), \
                 f"step {step} continues a pass staged as {self.spec_shape}, expected ({bsz}, {step}, {bsz})"
         a, b = step * bsz, (step + 1) * bsz
-        self.spec_shape = (bsz, step + 1, bsz)
+        self._record_spec_shape((bsz, step + 1, bsz))
         return (
             self.spec_conv[a:b].view(bsz, 1, -1),
             self.spec_beta[a:b].view(bsz, 1, -1),
             self.spec_g[a:b].view(bsz, 1, -1),
         )
+
+
+    def _record_spec_shape(self, shape: tuple):
+        """Record the staged pass's shape for the rewind. Inside a step-graph capture the graph replays the
+        staging writes but not this host-side record, so a replay re-records it: without that, a replayed pass
+        of one width after a pass of another (n-gram / hybrid drafts vary the verification width per round)
+        left the previous width here and the rewind's replay_job refused the mismatch"""
+        self.spec_shape = shape
+        if step_graph.capturing():
+            step_graph.on_replay(lambda: setattr(self, "spec_shape", shape))
 
 
     def scan_geometry(self):
