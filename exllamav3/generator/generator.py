@@ -28,7 +28,7 @@ from .visualizer import CacheVisualizer
 import time
 from ..util.device_copy import to_device
 import threading
-from collections import deque
+from collections import deque, OrderedDict
 from ..tokenizer import MMEmbedding
 from ..util import profile_opt
 
@@ -463,6 +463,17 @@ class Generator:
             draft_model.attach_to(model)
         self.dflash_draft = self.draft_model is not None and self.draft_model.caps.get("dflash_draft", False)
         self.mtp_draft = self.draft_model is not None and self.draft_model.caps.get("mtp_draft", False)
+
+        # MTP carries of recurrent checkpoints (EXL3_MTP_CARRY_CACHE, default on): the target's exported state for
+        # the token before a checkpoint, keyed like the checkpoint. A job resuming from a cached prefix otherwise
+        # feeds the drafter a zero state for its first uncached token, so its draft K/V there differs from a
+        # fresh prefill's, the drafts (and with them the verification shapes, whose rounding the target's logits
+        # depend on) differ, and greedy output of a cached prompt can differ from the fresh one
+        self.mtp_carries = OrderedDict() if (
+            self.mtp_draft and self.recurrent_cache is not None and
+            os.environ.get("EXL3_MTP_CARRY_CACHE", "1") != "0"
+        ) else None
+        self.mtp_carry_debug = os.environ.get("EXL3_MTP_CARRY_DEBUG", "0") != "0"
 
         # Confidence-calibrated draft truncation (draft model + dynamic draft, any mode). For
         # DFlash the fixed-size drafted block is truncated before verification; for AR draft
@@ -1572,6 +1583,28 @@ class Generator:
         # Trim to minimum length in batch
         draft_ids = torch.cat([d[:, :min_len] for d in draft_ids], dim = 0)
         return draft_ids
+
+
+    MTP_CARRIES_MAX = 4096      # LRU bound of the carry side-table (~16 KB each on Qwen4)
+
+    def note_mtp_carry(self, key, carry):
+        """Remember the MTP carry (host copies of the target's state for the token before the checkpoint, and any
+        further exports) of the recurrent checkpoint stored under key"""
+        if self.mtp_carries is None or key is None or carry is None:
+            return
+        self.mtp_carries[key] = carry
+        self.mtp_carries.move_to_end(key)
+        while len(self.mtp_carries) > self.MTP_CARRIES_MAX:
+            self.mtp_carries.popitem(last = False)
+
+
+    def mtp_carry_for(self, key):
+        if self.mtp_carries is None or key is None:
+            return None
+        carry = self.mtp_carries.get(key)
+        if carry is not None:
+            self.mtp_carries.move_to_end(key)
+        return carry
 
 
     def new_recurrent_state(self) -> PairedState:

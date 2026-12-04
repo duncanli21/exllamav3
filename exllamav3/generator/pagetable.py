@@ -233,8 +233,10 @@ class Sequence:
         self.mm_first_page = int(mm[0]) // PAGE_SIZE if mm.numel() else None
 
         # MTP carry hidden — last hidden state of the previous prefill chunk, used to seed
-        # the prev_hidden shift in update_kv_from_target. None until first prefill chunk runs.
+        # the prev_hidden shift in update_kv_from_target. None until first prefill chunk runs, or
+        # until a restored prefix brings its own (Generator.mtp_carries). mtp_carry_pos: the position it is for
         self.mtp_carry_hidden = None
+        self.mtp_carry_pos = None
 
 
     def prepare(self, has_prefix_token: bool, max_new_tokens: int):

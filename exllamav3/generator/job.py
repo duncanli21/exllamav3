@@ -311,6 +311,7 @@ class Job:
         self.recurrent_state = None
         self.last_recurrent_checkpoint_pos = None
         self.rolling_stash = None
+        self.rolling_carry = None   # MTP carry for the rolling checkpoint (Generator.mtp_carries)
 
         # Loop detector. A requeued job continues the detector of its first pass (whose input is the original
         # prompt, so it is primed only there)
@@ -1742,10 +1743,19 @@ class Job:
                 target_hidden = params.get("export_states")[-1]
                 self.mtp_last_aux = [s[:, -1:].clone() for s in params["export_states"][:-1]]
                 carry_hidden = seq.mtp_carry_hidden
+                carry_src = "chunk" if carry_hidden is not None else "zero"
                 if carry_hidden is None:
                     carry_hidden = torch.zeros_like(target_hidden[:, :1, :])
+                elif seq.mtp_carry_pos is not None and seq.mtp_carry_pos != prefill_start:
+                    carry_src = f"stale@{seq.mtp_carry_pos}"
+                carry_hidden = carry_hidden.to(target_hidden.device)
+                if self.generator.mtp_carry_debug:
+                    print(f" -- mtp carry: job {id(self):x} chunk [{prefill_start}, {prefill_end}) carry {carry_src} "
+                          f"|carry| {float(carry_hidden.float().abs().sum()):.6g} "
+                          f"|last| {float(target_hidden[:, -1:].float().abs().sum()):.6g}", flush = True)
                 shifted_hidden = torch.cat((carry_hidden, target_hidden[:, :-1, :]), dim = 1)
                 seq.mtp_carry_hidden = target_hidden[:, -1:, :].clone()
+                seq.mtp_carry_pos = prefill_end
                 self.mtp_last_hidden = seq.mtp_carry_hidden
             else:
                 shifted_hidden = None
@@ -1804,6 +1814,20 @@ class Job:
                         position = cached_pages * PAGE_SIZE,
                     )
                     self.last_recurrent_checkpoint_pos = self.recurrent_state.position
+                    # The MTP carry of the checkpoint, so the drafter's first uncached token gets the target state
+                    # a fresh prefill would give it
+                    carry = self.generator.mtp_carry_for(seq.page_hashes[cached_pages - 1]) if cached_pages else None
+                    if carry is not None:
+                        hidden, aux = carry
+                        dev = self.generator.model.output_device
+                        seq.mtp_carry_hidden = hidden.to(dev)
+                        seq.mtp_carry_pos = cached_pages * PAGE_SIZE
+                        # (a prompt whose whole prefill is cached drafts from it right away, as a fresh one does)
+                        self.mtp_last_hidden = seq.mtp_carry_hidden
+                        self.mtp_last_aux = [a.to(dev) for a in aux]
+                    if self.generator.mtp_carry_debug and self.generator.mtp_carries is not None:
+                        print(f" -- mtp carry: job {id(self):x} restored at {cached_pages * PAGE_SIZE}: "
+                              f"{'carry found' if carry is not None else 'no carry'}", flush = True)
 
             # Metrics
             self.cached_pages += cached_pages
@@ -1922,6 +1946,7 @@ class Job:
             page = seq.allocated_pages[last_page]
             assert page.kv_position == PAGE_SIZE
             cache.put(page.phash, self.recurrent_state, owner = self)
+            self.generator.note_mtp_carry(page.phash, self.mtp_carry_now())
 
             # Prevent setting the same checkpoint twice in a row if prefill ends on the first page of a chunk
             self.last_recurrent_checkpoint_pos = seq.kv_position
@@ -1961,12 +1986,14 @@ class Job:
         if self.last_recurrent_checkpoint_pos != pos:
             self.pipeline_flush()
             self.rolling_stash = self.recurrent_state.stash()
+            self.rolling_carry = self.mtp_carry_now()
 
 
     def drop_rolling_checkpoint(self):
         if self.rolling_stash is not None:
             self.generator.recurrent_cache.recycle(self.rolling_stash)
             self.rolling_stash = None
+        self.rolling_carry = None
 
 
     def page_anchor(self, position: int) -> bytes | None:
@@ -2005,15 +2032,34 @@ class Job:
                     if not at_boundary:
                         state.rewind_to(boundary)
                     cache.put(key, state)
+                    if at_boundary:
+                        self.generator.note_mtp_carry(key, self.mtp_carry_now())
                     self.last_recurrent_checkpoint_pos = boundary
 
         rolling, self.rolling_stash = self.rolling_stash, None
+        rolling_carry, self.rolling_carry = self.rolling_carry, None
         if rolling is not None:
             key = self.page_anchor(rolling["position"]) if past_last(rolling["position"]) else None
             if key is not None:
                 cache.adopt(key, rolling)
+                self.generator.note_mtp_carry(key, rolling_carry)
             else:
                 cache.recycle(rolling)
+
+
+    def mtp_carry_now(self):
+        """Host copies of the MTP carry for the sequence's current position (the target's exported state for the
+        token before it, and any further exports), or None without one that is known to be for this position"""
+        if self.generator.mtp_carries is None:
+            return None
+        seq = self.sequences[0]
+        if self.is_prefill_done():
+            hidden = self.mtp_last_hidden
+        else:
+            hidden = seq.mtp_carry_hidden if seq.mtp_carry_pos == seq.kv_position else None
+        if hidden is None:
+            return None
+        return hidden.cpu(), [a.cpu() for a in self.mtp_last_aux]
 
 
     def find_recurrent_stash(self, target_pos: int):
