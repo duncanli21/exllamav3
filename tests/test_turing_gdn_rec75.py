@@ -36,21 +36,24 @@ def _run(mixed_qkv, g, beta, state, nk, nv, slots, history, slots_in, rec75):
 @pytest.mark.parametrize("seqlen", [1, 3, 8])
 @pytest.mark.parametrize("mode", ["inplace", "inplace_slots", "spec"])
 @pytest.mark.parametrize("state_dtype", [torch.float, torch.half])
-def test_rec75_matches_generic(nk, nv, seqlen, mode, state_dtype):
-    torch.manual_seed(nk * 100 + nv + seqlen * 7 + len(mode))
-    bsz = 1
+@pytest.mark.parametrize("bsz", [1, 3])
+def test_rec75_matches_generic(nk, nv, seqlen, mode, state_dtype, bsz):
+    torch.manual_seed(nk * 100 + nv + seqlen * 7 + len(mode) + bsz)
     history = mode == "spec"
-    num_rows = 3 if mode != "inplace" else bsz
+    # Pool rows: base rows 0, 2, 4 and scratch rows 1, 3, 5 (the GDNState parity layout); in place: rows = batch
+    num_rows = 2 * bsz if mode != "inplace" else bsz
     mixed_qkv = torch.randn(bsz, seqlen, 2 * nk * 128 + nv * 128, device=DEV).to(torch.bfloat16)
     g = -torch.rand(bsz, seqlen, nv, device=DEV) * 2.0
     beta = torch.rand(bsz, seqlen, nv, device=DEV).to(torch.bfloat16)
     # The production pool: one state per row (history_stride 1)
     state = (torch.randn(num_rows, 1, nv, 128, 128, device=DEV) * 0.1).to(state_dtype)
-    slots = torch.tensor([2], dtype=torch.int32, device=DEV) if mode != "inplace" else None
-    slots_in = torch.tensor([0], dtype=torch.int32, device=DEV) if history else None
+    # (rows listed out of order, so a kernel indexing by batch position instead of slot shows)
+    slots = torch.tensor([2 * b + 1 for b in reversed(range(bsz))], dtype=torch.int32, device=DEV) \
+        if mode != "inplace" else None
+    slots_in = torch.tensor([2 * b for b in reversed(range(bsz))], dtype=torch.int32, device=DEV) if history else None
     out_a, st_a = _run(mixed_qkv, g, beta, state, nk, nv, slots, history, slots_in, False)
     out_b, st_b = _run(mixed_qkv, g, beta, state, nk, nv, slots, history, slots_in, True)
     assert torch.equal(out_a, out_b), (out_a.float() - out_b.float()).abs().max().item()
     assert torch.equal(st_a, st_b), (st_a - st_b).abs().max().item()
     if history:
-        assert torch.equal(st_b[0], state[0]), "speculative pass changed the base row"
+        assert torch.equal(st_b[0::2], state[0::2]), "speculative pass changed a base row"
