@@ -1038,6 +1038,8 @@ class PageTable:
                 print(" ← ".join([".."] + [f"{rotation[i + 1]:2}" for i in range(0, len(rotation) - 2, 2)] + [".."]))
 
         # Rotate pages
+        if getattr(self.generator, "mtp_carry_debug", False):
+            print(f" -- defrag: {sum(1 for r in all_rotations if r >= 0)} page moves", flush = True)
         all_rotations_cpu = torch.tensor(all_rotations, dtype = torch.int)
         @lru_cache
         def get_all_rotations(device):

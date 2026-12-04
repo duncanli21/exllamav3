@@ -1456,6 +1456,17 @@ class Generator:
                     window = idx + 1
                     break
         self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1)[:, :window])
+        if self.mtp_carry_debug:
+            # One line per job and round: position, the drafts, and the carry's checksum (to align two runs of a
+            # prompt and find the first round where the drafter's inputs or outputs differ)
+            row = 0
+            for job in self.active_jobs:
+                if not job.is_prefill_done(): continue
+                h = job.mtp_last_hidden
+                print(f" -- mtp draft: job {id(job):x} pos {job.sequences[0].kv_position} "
+                      f"carry {float(h.float().abs().sum()) if h is not None else 0.0:.6g} "
+                      f"ids {self.draft_ids_pinned[row, :window].tolist()} batch {batch_size}", flush = True)
+                row += 1
 
         if conf_cols and len(conf_cols) == window:
             self._draft_conf_round = {
