@@ -36,6 +36,10 @@ from ..util import profile_opt
 # (launch-all-samplers, one pinned stage, one synchronize) path
 _NO_BATCH_READBACK = False
 
+# EXL3_DEBUG_SERIAL_DECODE=1: decoding jobs run their draft and forward one at a time (see iterate)
+_serial_decode = os.environ.get("EXL3_DEBUG_SERIAL_DECODE", "0") != "0"
+
+
 class Generator:
 
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
@@ -851,6 +855,38 @@ class Generator:
                 self.pipeline.flush()
             self.reap_pipeline_failures(results)
 
+        # EXL3_DEBUG_SERIAL_DECODE=1 (verification only): every decoding job takes its draft and its forward as a
+        # batch of its own, in turn, so each one runs exactly the row counts, kernels and graphs a single request
+        # does, while sharing the cache, recurrent slots, pages and scheduling with the others. Concurrent greedy
+        # output must then match each request's single-request output bit for bit; a mismatch is a batching
+        # bookkeeping bug (slots, pages, states, carries), not batched-kernel rounding
+        decoding = [job for job in self.active_jobs if job.is_prefill_done()]
+        if _serial_decode and len(decoding) > 1:
+            jobs = list(self.active_jobs)
+            survivors = []
+            for job in decoding:
+                self.active_jobs = [job]
+                self._decode_step(results)
+                survivors += self.active_jobs
+            self.active_jobs = [j for j in jobs if not j.is_prefill_done() or any(j is s for s in survivors)] + \
+                [s for s in survivors if not any(s is j for j in jobs)]
+        else:
+            self._decode_step(results)
+
+        # Visualization
+        if self.visualizer:
+            self.update_visualizer()
+
+        # Disk tier: queue the complete pages of the active sequences (see disk_cache_write_interval)
+        if self.disk_page_cache is not None and self.active_jobs and self.disk_cache_write_interval > 0:
+            self.write_behind()
+
+        # Finished iteration
+        return results
+
+
+    def _decode_step(self, results: list):
+        """Draft (if any) and the generation forward over the active jobs that have finished prefill"""
         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
         draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
         round_start = None
@@ -890,17 +926,6 @@ class Generator:
             # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
             drafted = draft_tokens.shape[-1]
             self.sparse_head.note_round(time.perf_counter() - round_start, drafted, drafted if self.mtp_draft else 1)
-
-        # Visualization
-        if self.visualizer:
-            self.update_visualizer()
-
-        # Disk tier: queue the complete pages of the active sequences (see disk_cache_write_interval)
-        if self.disk_page_cache is not None and self.active_jobs and self.disk_cache_write_interval > 0:
-            self.write_behind()
-
-        # Finished iteration
-        return results
 
 
     def close(self):
