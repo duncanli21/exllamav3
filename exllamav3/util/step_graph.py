@@ -57,6 +57,14 @@ _verbose = os.environ.get("EXL3_STEP_GRAPH_VERBOSE", "0") != "0"
 # carries position tensors (query positions and rope read those)
 _VARYING_SCALARS = {"position"}
 
+# EXL3_STEP_GRAPH_HC=1: the hyper-connection stream modules join the segments (ExpandStreams, and a GatedResidual in
+# its final-mixer form), so the first block runs graphed with the stream broadcast and the head with the mixer
+_hc_capture = os.environ.get("EXL3_STEP_GRAPH_HC", "0") == "1"
+# EXL3_STEP_GRAPH_QSA=1: QSA attention blocks join the segments on steps whose whole context stays in the dense
+# regime (max(cache_seqlens) + q_len <= the indexer's sparse threshold): there the BC step reads only device-side
+# lengths and positions. Steps past the threshold cut their segments at the QSA blocks again (they run eagerly)
+_qsa_dense_capture = os.environ.get("EXL3_STEP_GRAPH_QSA", "0") == "1"
+
 _recorder = None
 _pools = {}
 _streams = {}
@@ -123,7 +131,12 @@ def on_replay(fn):
     _capture_actions.append(fn)
 
 
-def _capturable(module) -> bool:
+def _is_qsa_block(module) -> bool:
+    return type(module).__name__ == "TransformerBlock" and \
+        getattr(getattr(module, "attn", None), "qsa_indexer", None) is not None
+
+
+def _capturable(module, qsa_dense: bool = False) -> bool:
     name = type(module).__name__
     if name == "TransformerBlock":
         mlp = getattr(module, "mlp", None)
@@ -132,25 +145,53 @@ def _capturable(module) -> bool:
         # QSA attention (Qwen4): the sparse regime's scan width, query position and the dense/sparse switch are host
         # scalars of the step (BC_Attention.step), baked into the kernels when they run inside a step capture
         # (EXL3_GRAPHS=0) and in no graph key, so replays would attend with a stale selection. Those blocks run
-        # eagerly between the captured segments
-        return getattr(getattr(module, "attn", None), "qsa_indexer", None) is None
+        # eagerly between the captured segments, except on dense-regime steps (EXL3_STEP_GRAPH_QSA, see run)
+        return qsa_dense or not _is_qsa_block(module)
     if name == "Linear":
         return bool(module.caps.get("logits_output"))
+    if _hc_capture:
+        if name == "ExpandStreams":
+            return True
+        if name == "GatedResidual":
+            return not module.use_combine
     # (DFlash2Block: the DFlash2 drafter's layers; DFlash2Selector is an identity in the module walk)
     return name in ("AttnResidual", "ExpandBlockStates", "RMSNorm", "DFlash2Block", "DFlash2Selector")
 
 
-def segments(model, a: int, b: int) -> list[tuple[int, int, bool]]:
+def _qsa_threshold(model) -> int | None:
+    """Smallest sparse threshold among the QSA blocks of the walk, None without any (cached per model)"""
+    t = model.__dict__.get("_step_qsa_threshold", ...)
+    if t is ...:
+        ths = [m.attn.qsa_indexer.sparse_threshold() for m, _, _ in model.fwd_modules if _is_qsa_block(m)]
+        t = model.__dict__["_step_qsa_threshold"] = min(ths) if ths else None
+    return t
+
+
+def _qsa_dense_step(model, x: torch.Tensor, params: dict) -> bool:
+    """Whether every QSA block of this step attends in the dense regime (same test as Attention.decode_flash_attn
+    and BC_Attention.step: max(cache_seqlens) + q_len over the threshold is sparse)"""
+    if not _qsa_dense_capture:
+        return False
+    th = _qsa_threshold(model)
+    if th is None or x.dim() < 2 or params.get("cache_seqlens") is None:
+        return False
+    from .tensor import get_for_device
+    seqlens = get_for_device(params, "cache_seqlens", "cpu")
+    return int(seqlens.max()) + x.shape[1] <= th
+
+
+def segments(model, a: int, b: int, qsa_dense: bool = False) -> list[tuple[int, int, bool]]:
     """fwd_modules[a:b] cut into (start, end, capturable) runs, cached per range. model: anything with a
-    fwd_modules list of (module, layer instance, module index) and a __dict__ for the graph state"""
+    fwd_modules list of (module, layer instance, module index) and a __dict__ for the graph state. qsa_dense: the
+    step attends in the QSA dense regime, where QSA blocks are capturable"""
     cache = model.__dict__.setdefault("_step_segments", {})
-    segs = cache.get((a, b))
+    segs = cache.get((a, b, qsa_dense))
     if segs is None:
         segs = []
         mods = model.fwd_modules
         def cap_at(k):
             m = mods[k][0]
-            return _capturable(m) and m.device is not None and torch.device(m.device).type == "cuda"
+            return _capturable(m, qsa_dense) and m.device is not None and torch.device(m.device).type == "cuda"
         i = a
         while i < b:
             cap = cap_at(i)
@@ -167,7 +208,7 @@ def segments(model, a: int, b: int) -> list[tuple[int, int, bool]]:
             else:
                 segs.append((i, j, cap))
             i = j
-        cache[(a, b)] = segs
+        cache[(a, b, qsa_dense)] = segs
     return segs
 
 
@@ -237,7 +278,8 @@ def run(model, x: torch.Tensor, params: dict, a: int, b: int, run_range, on_segm
     if rows == 0 or rows > MAX_ROWS:
         return run_range(x, params, a, b)
     segs_state = model.__dict__.setdefault("_step_graph_state", {})
-    for i, j, cap in segments(model, a, b):
+    # (a segment range common to both cuts holds no QSA block, so its graphs serve either regime)
+    for i, j, cap in segments(model, a, b, _qsa_dense_step(model, x, params)):
         if not cap:
             x = run_range(x, params, i, j)
             continue

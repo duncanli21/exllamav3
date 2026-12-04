@@ -11,7 +11,7 @@ from ..ext import exllamav3_ext as ext
 from ..util.backend import QKV_SLICE
 from ..util.turing import sliced_gemv_sk
 from ..model.model_tp_alloc import TPAllocation, TPReplicated, tp_add_layer, tp_layer_key, tp_attn_replicated
-from ..util import profile_opt
+from ..util import profile_opt, step_graph
 import os
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
 from .attention_fn.bc_attn import tp_head_unit as _tp_head_unit, trace_step as _bc_trace_step
@@ -1244,6 +1244,8 @@ class Attention(Module):
                 return o
 
         if self.qsa_indexer is not None:
+            # The python QSA path sizes its launches from the host lengths: a step graph cannot repeat it
+            step_graph.fail_guard(params)
             qsa_q_idx = self.qsa_indexer.update_planes(qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params)
 
         q, k, v, g = self.project_qkv(x, params)
