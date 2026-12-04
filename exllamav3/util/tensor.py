@@ -124,6 +124,12 @@ def get_for_device(
     break if the tensor is updated after being accessed in this way. Intended for tensors that are read-only for the
     lifetime of the dict, such as RoPE coefficients during a single forward pass.
     """
+    # A device tensor with a host copy beside it (key + "_host", the tensor-parallel workers' small step inputs):
+    # host reads take the copy instead of a device-to-host transfer, which would wait for the device
+    if (device == "cpu" or (isinstance(device, torch.device) and device.type == "cpu")) and isinstance(key, str):
+        host_key = key + "_host"
+        if host_key in input_dict:
+            key = host_key
     if _step_graph.enabled:
         _step_graph.note_input(input_dict, key, device)
     if key not in input_dict and default is not no_default:

@@ -14,6 +14,12 @@ from ..util import log_tp, set_t0, step_graph
 
 _no_fwd_barrier = os.environ.get("EXL3_TP_NO_FWD_BARRIER", "1") != "0"
 _stream_hash_passes = int(os.environ.get("EXL3_TP_STREAM_HASH", "0") or "0")
+# EXL3_TP_HOST_INPUTS=1: workers also keep host copies of the small step inputs that modules read on the host
+# (key + "_host", see get_for_device), so those reads cost no device-to-host transfer and no wait for the device
+_host_mirrored = (
+    ("cache_seqlens", "recurrent_slots", "recurrent_slots_scan", "recurrent_slots_scan_in")
+    if os.environ.get("EXL3_TP_HOST_INPUTS", "0") == "1" else ()
+)
 _stream_hash_skip = int(os.environ.get("EXL3_TP_STREAM_HASH_SKIP", "0") or "0")
 
 
@@ -266,6 +272,9 @@ def mp_model_forward(
     ]:
         p = params.get(tensor_param)
         if p is not None:
+            if tensor_param in _host_mirrored:
+                # (read on the host by get_for_device(..., "cpu"): QSA regime, PLE slot, chunked GDN rows)
+                params[tensor_param + "_host"] = consumer.recv(p)
             params[tensor_param] = consumer.recv(p, cuda = True)
 
     p = params.get("indexed_embeddings")
