@@ -37,12 +37,18 @@ from ..util import round_timing
 # (launch-all-samplers, one pinned stage, one synchronize) path
 _NO_BATCH_READBACK = False
 
+# EXL3_DFLASH_ASYNC_IDS=0: read the DFlash drafted ids back with a blocking copy at the end of the draft, instead
+# of a stream-ordered copy waited for where the verify pass first reads them
+_async_draft_ids = os.environ.get("EXL3_DFLASH_ASYNC_IDS", "1") != "0"
+
 class Generator:
 
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
     # defaults keep iterate() valid on stubbed instances)
     sparse_head = None
     _sparse_flag = False
+    _draft_ids_pending = None
+    dflash_draft = False
 
     def __init__(
         self,
@@ -361,6 +367,8 @@ class Generator:
                 dtype = torch.long,
                 pin_memory = True
             )
+        # Readback events of the asynchronous drafted-ids copies, per drafter device
+        self._draft_ids_events = {}
 
         # CPU page cache tier, and the disk tier behind it
         self.cpu_page_cache = None
@@ -870,11 +878,14 @@ class Generator:
 
         # Long suffix-match draft over the regular one, when a job is repeating its context
         if self.hybrid_draft_tokens:
+            self._wait_draft_ids()
             draft_tokens = self.iterate_hybrid_gen(
                 draft_tokens, self.row_limited(self.hybrid_draft_tokens)
             )
 
         self.iterate_gen(results, draft_tokens)
+        # (a round that verified nothing leaves no readback in flight)
+        self._wait_draft_ids()
         if rt:
             if draft_tokens is not None: rt.end()
             else: rt.discard()
@@ -1549,9 +1560,32 @@ class Generator:
                 return None
             window = w_used
 
-        self.draft_ids_pinned[:batch_size, :window].copy_(new_ids[:batch_size, :window])
+        dst = self.draft_ids_pinned[:batch_size, :window]
+        if _async_draft_ids and new_ids.is_cuda and dst.is_contiguous() and not self.hybrid_draft_tokens:
+            # Stream-ordered readback; the verify staging runs while the drafter, the head and the selector
+            # finish, and iterate_gen waits for the ids only where it reads them (_wait_draft_ids)
+            dst.copy_(new_ids[:batch_size, :window], non_blocking = True)
+            ev = self._draft_ids_events.get(new_ids.device)
+            if ev is None:
+                ev = self._draft_ids_events[new_ids.device] = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(new_ids.device))
+            self._draft_ids_pending = ev
+        else:
+            dst.copy_(new_ids[:batch_size, :window])
         if rt: rt.mark("d_ids")
         return self.draft_ids_pinned[:, :window]
+
+
+    def _wait_draft_ids(self):
+        """Wait for the drafted ids iterate_draftmodel_dflash_gen read back asynchronously, if any are in flight"""
+        ev = self._draft_ids_pending
+        if ev is None:
+            return
+        self._draft_ids_pending = None
+        rt = round_timing.timer
+        if rt: rt.mark("v_prep")
+        ev.synchronize()
+        if rt: rt.mark("v_ids")
 
 
     def iterate_ngram_gen(self, results: list):
@@ -1862,6 +1896,7 @@ class Generator:
             arena[0], max_pages_batch, seq_bi, seq_kvp, seq_rope, batch_ids, dec_ids, dec_pages, dec_offsets
         )
         if not decode_rows:
+            self._wait_draft_ids()
             input_ids_list = []
             for job in batch_jobs:
                 input_ids_list += job.get_input_ids_list(draft_tokens, len(input_ids_list), add_to_cache = True)
@@ -2253,9 +2288,14 @@ class Generator:
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
         if self.dflash_draft:
             if rt: rt.mark("v_accept")
+            # The rows' K/V positions go along from the host (the ring plan reads them; cache_seqlens is the
+            # output rank's device copy under TP). Host-side tables are views of the step's pinned arena, which
+            # the next round may restage before its first sync (EXL3_DFLASH_ASYNC_IDS): the update uploads
+            # copies of its own
             update_params = {
-                "block_table": block_index,
-                "cache_seqlens": p_cache_seqlens,
+                "block_table": block_index.clone(),
+                "cache_seqlens": p_cache_seqlens.clone() if p_cache_seqlens.device.type == "cpu" else p_cache_seqlens,
+                "cache_seqlens_host": seq_kvp,
             }
             lengths = accepted_lengths
             if self.draft_recurrent:

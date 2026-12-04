@@ -7,6 +7,13 @@ from ...model.model_tp_fn import mp_model_forward_embedding
 from ...modules import Module, Linear, RMSNorm
 from ...util.rope import RopeSettings, RoPE
 from ...util.tensor import get_for_device, to2
+import os
+
+# EXL3_DFLASH_EMB_PINNED=0: the tensor-parallel target's (host-side) embedding table hands the drafter's block
+# embedding to the device through a pageable copy, which waits for the whole stream (the previous round's draft
+# K/V update) before the drafter can be launched. By default it goes through the table's pinned staging buffer, as
+# the verify forward's does: the generator syncs between the two uses
+_emb_pinned = os.environ.get("EXL3_DFLASH_EMB_PINNED", "1") != "0"
 
 class DFlashInputLayer(Module):
 
@@ -131,6 +138,8 @@ class DFlashInputLayer(Module):
                 x = m.forward(m.prepare_for_device(x, p), p)
         else:
             # The output rank runs the table and, on targets that normalize it, the embedding norm
+            if _emb_pinned:
+                params["pinned_staging"] = True
             x = self.attached_model().tp_producer.send(x)
             x = self.attached_model().tp_dispatch_master(
                 mp_model_forward_embedding, (x, params, self.embed_modules))

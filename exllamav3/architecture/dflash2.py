@@ -333,10 +333,11 @@ class DFlash2Model(Model):
         if target.loaded_tp:
             # Tensor-parallel target: each rank takes the selector's top-k over its vocabulary slice of
             # the head and the candidates are merged on the output device, so only k ids and scores per
-            # row cross the ranks, never the logits. The drafter stays on one device
-            staged = target.tp_producer.send(state[:, 1:].half())
+            # row cross the ranks, never the logits. The drafter stays on one device. The state goes over as the
+            # device tensor: the target broadcasts it to the ranks, or stages it through its arena (on the drafter's
+            # device that readback waits for the drafter)
             unary, cands = target.tp_dispatch_lm_head_topk(
-                (staged, head_params), self.selector.top_k,
+                (state[:, 1:].half(), head_params), self.selector.top_k,
                 scale = self.config.output_multiplier, softcap = topk_cap, vocab_size = vocab_size,
             )
             out, confidence = self.selector.walk_candidates(

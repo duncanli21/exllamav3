@@ -444,6 +444,26 @@ def mp_model_forward_lm_head_argmax(
     return (out_v, out_i) if device == output_device else None
 
 
+def _head_input(local_context: dict, shared_input):
+    """
+    The drafter state a head call reads: a shared-arena descriptor, or a device broadcast (Model_TPMixin.
+    tp_dispatch_lm_head_topk with a CUDA state, EXL3_DFLASH_TP_BCAST). A broadcast is stream-ordered on every
+    rank: the output rank (which holds the state, passed in its own copy of the descriptor) publishes it when its
+    stream reaches this point, the others receive it into a fresh buffer, so the host never waits for the drafter
+    to finish and the bytes are the ones the arena would have carried
+    """
+    if isinstance(shared_input, torch.Tensor):
+        # The output rank's own state, when it holds the whole head
+        return shared_input
+    if isinstance(shared_input, dict) and shared_input.get("method") == "bcast":
+        x = shared_input.get("tensor")
+        if x is None:
+            x = torch.empty(shared_input["shape"], dtype = shared_input["dtype"], device = local_context["device"])
+        local_context["backend"].broadcast(x, shared_input["src"])
+        return x
+    return local_context["inf_consumer"].recv(shared_input)
+
+
 def mp_model_forward_lm_head_topk(
     local_context: dict,
     shared_input: dict,
@@ -463,12 +483,11 @@ def mp_model_forward_lm_head_topk(
     the selector's scaling and softcap are applied here so the scores compare across shards. A shard
     narrower than k pads with -inf.
     """
-    consumer = local_context["inf_consumer"]
     device = local_context["device"]
     output_device = local_context["output_device"]
     backend = local_context["backend"]
 
-    x = consumer.recv(shared_input)
+    x = _head_input(local_context, shared_input)
 
     if offset >= 0:
         module = local_context["logits_module"]

@@ -14,6 +14,134 @@ from ..util.device_copy import to_device
 import weakref
 
 from ..util.tensor import get_for_device
+from ..util import step_graph
+import os
+
+# EXL3_DFLASH_KV_GRAPH=0: run the DFlash K/V update from the target's taps eagerly every round. By default an
+# update of one row whose window ring does not shift replays a CUDA graph captured per accepted length (the same
+# kernels at the same shapes, with the ring writes as index copies), in place of ~40 launches. Needs the step-graph
+# mode (EXL3_STEP_GRAPH or EXL3_TP_STEP_GRAPH), which keeps the extension's own graphs out of the capture
+_kv_graph = os.environ.get("EXL3_DFLASH_KV_GRAPH", "1") != "0"
+_KV_GRAPH_WARMUP = 2
+
+
+def _row_positions(params: dict) -> list[int]:
+    """The rows' K/V positions: the host copy the generator passes along, or a readback of cache_seqlens"""
+    p = params.get("cache_seqlens_host")
+    return list(p) if p is not None else params["cache_seqlens"].tolist()
+
+
+class _KVGraph:
+    """A captured K/V update for one row of n accepted tokens: the taps' projection and norm, then every sliding
+    layer's K/V projection, rope and window-ring write"""
+    def __init__(self):
+        self.runs = 0
+        self.failed = False
+        self.graph = None
+        self.rings = None       # data pointers of the rings the graph writes
+        self.cat_in = None      # (1, n, taps * hidden), the concatenated taps
+        self.pos = None         # (1,) int32, the row's K/V position (rope)
+        self.idx = None         # (n,) int64, the flat ring rows written (slot * S + cache_pos + j)
+        self.pos_host = None
+        self.idx_host = None
+
+
+def _kv_rows(model, th: torch.Tensor, params: dict, pos: torch.Tensor, idx: torch.Tensor, rings: list):
+    """dflash_update_kv_from_target's layer loop for one row, the ring writes as index copies of the same rows"""
+    bsz, seqlen = th.shape[:2]
+    for layer, (k_states, v_states) in zip(model.attn_modules, rings):
+        k = layer.k_proj.forward(th, params)
+        v = layer.v_proj.forward(th, params)
+        k = k.view(bsz, seqlen, layer.num_kv_heads, layer.head_dim)
+        v = v.view(bsz, seqlen, layer.num_kv_heads, layer.head_dim)
+        k, _ = layer.rope.apply(
+            k, None, 0, pos, None, True,
+            layer.k_norm_tensor, None, layer.norm_eps, layer.norm_constant_bias, None,
+        )
+        k_states.view(-1, *k_states.shape[2:]).index_copy_(0, idx, k[0])
+        v_states.view(-1, *v_states.shape[2:]).index_copy_(0, idx, v[0])
+
+
+def _kv_update_graphed(model, target_hidden: list, params: dict, lengths: list[int] | None) -> bool:
+    """
+    The K/V update of dflash_update_kv_from_target through a CUDA graph per accepted length, for a batch of one
+    row whose taps sit on the drafter's device and whose window ring does not drop pages this round. The graph
+    runs the eager path's kernels at the eager path's shapes (the first _KV_GRAPH_WARMUP updates of each length
+    run eagerly, so lazy setup and the GEMM autotuner see them outside the capture), so the rows written are the
+    same bytes. Returns False when the update must run eagerly.
+    """
+    if not (_kv_graph and step_graph.enabled):
+        return False
+    rsg = params.get("recurrent_states")
+    if rsg is None or len(rsg) != 1 or lengths is None or len(lengths) != 1 or lengths[0] <= 0:
+        return False
+    if getattr(model, "layer_context", None) is not None:
+        return False
+    n = lengths[0]
+    device = torch.device(model.input_layer.device)
+    layers = model.attn_modules
+    for layer in layers:
+        if (
+            not isinstance(layer, SlidingAttention) or torch.device(layer.device) != device or
+            getattr(layer, "k_proj_ctx", None) is not None or getattr(layer, "v_proj_ctx", None) is not None or
+            getattr(layer, "k_norm_ctx", None) is not None
+        ):
+            return False
+    if device.type != "cuda" or any(t.device != device or t.shape[0] != 1 for t in target_hidden):
+        return False
+
+    plan = layers[0].plan_state_rows(rsg, _row_positions(params), lengths, n)
+    slot, pos0, cache_pos, _, shift = plan[0]
+    if shift:
+        return False
+    rings = [rsg[0].cache.get_recurrent_layer((layer.layer_idx, 0)).get_state_tensors() for layer in layers]
+    S = rings[0][0].shape[1]
+    if any(k.shape[1] != S or not k.is_contiguous() or not v.is_contiguous() for k, v in rings):
+        return False
+    ptrs = [(k.data_ptr(), v.data_ptr()) for k, v in rings]
+
+    graphs = model.__dict__.setdefault("_kv_graphs", {})
+    e = graphs.get(n)
+    if e is None:
+        e = graphs[n] = _KVGraph()
+    if e.failed:
+        return False
+    if e.graph is not None and e.rings != ptrs:
+        # The rings were reallocated (cache reload): capture again
+        e.graph = None
+    if e.graph is None:
+        if e.runs < _KV_GRAPH_WARMUP:
+            e.runs += 1
+            return False
+        e.cat_in = torch.empty((1, n, sum(t.shape[-1] for t in target_hidden)), dtype = target_hidden[0].dtype, device = device)
+        e.pos = torch.empty((1,), dtype = torch.int32, device = device)
+        e.idx = torch.empty((n,), dtype = torch.long, device = device)
+        e.pos_host = torch.empty((1,), dtype = torch.int32, pin_memory = True)
+        e.idx_host = torch.empty((n,), dtype = torch.long, pin_memory = True)
+        g = torch.cuda.CUDAGraph()
+        try:
+            torch.cuda.synchronize(device)
+            with torch.cuda.device(device):
+                with torch.cuda.graph(g, stream = step_graph._capture_stream(device), capture_error_mode = "thread_local"):
+                    th = model.input_layer.proj.forward(e.cat_in, {}, out_dtype = torch.half)
+                    th = model.input_layer.norm.forward(th, {}, out_dtype = torch.half)
+                    _kv_rows(model, th, params, e.pos, e.idx, rings)
+        except Exception as ex:
+            e.failed = True
+            print(f" -- DFlash K/V update graph ({n} rows) stays eager: {type(ex).__name__}: {str(ex)[:300]}", flush = True)
+            return False
+        e.graph, e.rings = g, ptrs
+
+    # Inputs, stream-ordered ahead of the replay. The pinned staging is refilled only at the next update, after the
+    # next verify pass's sync
+    torch.cat(target_hidden, dim = -1, out = e.cat_in)
+    e.pos_host[0] = pos0
+    e.pos.copy_(e.pos_host, non_blocking = True)
+    torch.arange(slot * S + cache_pos, slot * S + cache_pos + n, out = e.idx_host)
+    e.idx.copy_(e.idx_host, non_blocking = True)
+    e.graph.replay()
+    SlidingAttention.commit_state_rows(rsg, plan)
+    return True
 
 # TODO: Support DFlash models trained in Speculators (includes lm_head for speculator with limited vocabulary?)
 
@@ -150,6 +278,10 @@ def dflash_update_kv_from_target(
         max_length = max(lengths)
         target_hidden = [t[:, :max_length] for t in target_hidden]
 
+    # One row with no ring shift: a captured graph of the whole update (EXL3_DFLASH_KV_GRAPH)
+    if _kv_update_graphed(model, target_hidden, params, lengths):
+        return
+
     # Ensure all state snapshots are on the same device
     device = model.input_layer.device
     for i in range(len(target_hidden)):
@@ -174,7 +306,7 @@ def dflash_update_kv_from_target(
     if rsg is not None:
         swa_layer = next((l for l in model.attn_modules if isinstance(l, SlidingAttention)), None)
         if swa_layer is not None:
-            ring_plan = swa_layer.plan_state_rows(rsg, params["cache_seqlens"].tolist(), lengths, target_seqlen)
+            ring_plan = swa_layer.plan_state_rows(rsg, _row_positions(params), lengths, target_seqlen)
 
     # Update KV layers
     for idx, layer in enumerate(model.attn_modules):

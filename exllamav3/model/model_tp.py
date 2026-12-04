@@ -16,6 +16,10 @@ import uuid
 from ..util import log_tp, global_t0
 from ..tokenizer.mm_embedding import send_embeddings
 
+# EXL3_DFLASH_TP_BCAST=0: send the DFlash2 drafter's state to the head shards through the shared arena (a blocking
+# readback of the state) instead of a device broadcast (see tp_dispatch_lm_head_topk)
+_dflash_tp_bcast = os.environ.get("EXL3_DFLASH_TP_BCAST", "1") != "0"
+
 
 def _find_raw_tensor(obj, path = "args"):
     """
@@ -475,6 +479,12 @@ class Model_TPMixin:
         global top-k. Returns (scores, ids) of shape (..., top_k), unsorted, on the output device. Candidates
         stop at vocab_size (default: the configured vocabulary; a drafter may pass the unpadded one).
 
+        args[0] is the drafter state: a shared-arena descriptor, or the CUDA tensor itself on the output device.
+        A CUDA state reaches the ranks by a device broadcast when every rank takes part (EXL3_DFLASH_TP_BCAST,
+        default on), so the host does not wait for the drafter before dispatching the head; the child ranks'
+        acks are then left in flight like a forward's (tp_drain_acks), so the host does not wait for them either.
+        Otherwise it goes through the arena as before.
+
         Dispatch follows self.active_devices order so the output-device pseudo-worker, if participating,
         runs after the spawned workers have been sent their command.
         """
@@ -485,16 +495,34 @@ class Model_TPMixin:
             if b > a:
                 ad[device] = a
         vocab = vocab_size or self.config.vocab_size
+        x, rest = args[0], args[1:]
+        local = isinstance(x, torch.Tensor)
 
         if len(ad) == 1 and self.tp_output_device in ad:
+            if local:
+                direct = _dflash_tp_bcast and x.is_cuda and x.device.index == self.tp_output_device
+                x = x.contiguous() if direct else self.tp_producer.send(x)
             return self.tp_worker_dispatch_single(
                 self.tp_output_device,
                 mp_model_forward_lm_head_topk,
-                args + (ad[self.tp_output_device], None, None, vocab, top_k, scale, softcap)
+                (x,) + rest + (ad[self.tp_output_device], None, None, vocab, top_k, scale, softcap)
             )
 
         gd = sorted(set(ad.keys()) | {self.tp_output_device})
         ldims = [top_k if d in ad else 0 for d in gd]
+
+        bcast = (
+            local and _dflash_tp_bcast and self.tp_backend in ("native", "nccl") and
+            x.is_cuda and x.device.index == self.tp_output_device and set(gd) == set(self.active_devices)
+        )
+        if bcast:
+            x = x.contiguous()
+            desc = {"method": "bcast", "shape": tuple(x.shape), "dtype": x.dtype, "src": self.tp_output_device}
+            local_desc = dict(desc, tensor = x)
+        elif local:
+            desc = local_desc = self.tp_producer.send(x)
+        else:
+            desc = local_desc = x
 
         dispatched = []
         for device in self.active_devices:
@@ -502,15 +530,21 @@ class Model_TPMixin:
                 self.tp_worker_dispatch(
                     device,
                     mp_model_forward_lm_head_topk,
-                    args + (ad.get(device, -1), gd, ldims, vocab, top_k, scale, softcap)
+                    (local_desc if device == self.tp_output_device else desc,) + rest +
+                    (ad.get(device, -1), gd, ldims, vocab, top_k, scale, softcap)
                 )
                 dispatched.append(device)
 
-        out = None
-        for device in dispatched:
-            r = self.tp_worker_result(device)
-            if device == self.tp_output_device:
-                out = r
+        if bcast:
+            # The child ranks return None; their acks drain at the next dispatch, as a forward's do
+            out = self.tp_worker_result(self.tp_output_device)
+            self.tp_pending_acks = [d for d in dispatched if d != self.tp_output_device]
+        else:
+            out = None
+            for device in dispatched:
+                r = self.tp_worker_result(device)
+                if device == self.tp_output_device:
+                    out = r
         assert out is not None, "TP logic error"
         all_v, all_i = out
         v, idx = torch.topk(all_v, top_k, dim = -1, sorted = False)
