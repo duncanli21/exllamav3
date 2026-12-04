@@ -56,6 +56,16 @@ _bc_trace = os.environ.get("EXL3_BC_ATTN_TRACE", "0") != "0"
 # (Inkling2), over the conv tails of the rank's shard. Off by default: a rank's step then runs eagerly. A rank
 # holding the whole layer (EXL3_TP_ATTN_REPLICATE, model_tp_alloc.tp_attn_replicated) takes it regardless
 _tp_conv = os.environ.get("EXL3_TP_BC_CONV", "0") != "0"
+# EXL3_QSA_DEVICE_SCALARS=1: QSA sparse slots read each job's scan width and query position from a device array
+# written from cache_seqlens (MULTIROW scorer / expander, one block-table row per job) instead of host scalars
+# patched into their own graphs. Enables batched sparse decode (bsz 2..MAX_BSZ, each row its own length; dense
+# rows of a mixed batch select every complete block, as the eager path does) and makes the sparse slots safe
+# inside whole-step graphs (util/step_graph.py). Needs an extension built from this branch (configure_slot_qsa takes
+# seq_state); with an older one the flag is ignored
+qsa_device_scalars = (
+    os.environ.get("EXL3_QSA_DEVICE_SCALARS", "0") == "1" and
+    "seq_state" in (getattr(getattr(ext, "BC_Attention", None), "configure_slot_qsa", None).__doc__ or "")
+)
 
 def _trace_build(m, result, kind, split_inputs = False):
     if _bc_trace:
@@ -669,35 +679,40 @@ class BCAttn:
             scores.fill_(-float("inf"))
             pool_idx = sbuf("bca_qsa_pool_idx", R, kp_pool, dtype = torch.int32)
             indices = sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
+            # Device-scalar slots (batched, or EXL3_QSA_DEVICE_SCALARS): T / q_pos0 / bound_max are per-job pointers
+            # into the seq-state array (row 1 at +MAX_BSZ ints, so 16-byte aligned), the block table one row per job
+            mr = 1 if (bsz > 1 or qsa_device_scalars) else 0
+            bnd_t = "*i32:16" if mr else "i32"
+            seq_state = g_tensor_cache.get(dev, (2, MAX_BSZ), torch.int32, "bca_qsa_seq_state") if mr else None
 
             # Key tile ladder: at BLOCK_N 128 the scoring kernel's FMA-lowered dot (sm_75, Triton 3.5) needs more than
             # the 64 KB of shared memory Turing grants; the grid follows the tile (s_max is a multiple of 128)
-            for block_n in (128, 64, 32):
+            for fewq_bn in (128, 64, 32):
                 try:
                     k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
                         {"q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
                          "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
-                         "T": "i32", "R": "i32", "q_pos0": "i32",
-                         "bound_max": "i32", "block_table": "*i32:16", "num_pages_per_row": "i32"}
+                         "T": bnd_t, "R": "i32", "q_pos0": bnd_t,
+                         "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32"}
                         | {n: "constexpr" for n in (
                             "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
                             "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
                         dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
                              S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                             BLOCK_N = block_n, SEQ = q_len, MULTIROW = 0, EPP = PAGE_SIZE // cr,
+                             BLOCK_N = fewq_bn, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
                              DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
                     break
                 except BCKernelTooLarge:
-                    if block_n == 32:
+                    if fewq_bn == 32:
                         raise
-            fewq_gy = s_max // block_n
+            fewq_gy = s_max // fewq_bn
 
             k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
-                {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": "i32"}
+                {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": bnd_t}
                 | {n: "constexpr" for n in (
                     "P", "SEL", "K_pad", "KP_pool", "TAIL", "SEQ", "MULTIROW", "BLOCK")},
                 dict(P = cr, SEL = idx.block_topk, K_pad = k_pad, KP_pool = kp_pool,
-                     TAIL = 1, SEQ = q_len, MULTIROW = 0, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
+                     TAIL = 1, SEQ = q_len, MULTIROW = mr, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
 
             # Quantized K/V: the gather reads the packed pages through the shared QC
             # loaders (scales + H32 appended to the runtime args, same as the dense slots)
@@ -709,11 +724,13 @@ class BCAttn:
                  "split_len": "i32", "k_scales": "*fp16:16", "v_scales": "*fp16:16", "h32": "*fp16:16"}
                 | {n: "constexpr" for n in (
                     "n_q_heads", "n_kv_heads", "page_size", "head_dim", "K_pad", "scale",
-                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL")},
+                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV", "FINAL", "SEQ")},
+                # SEQ: query rows per job, the block-table row of a row (device-scalar slots pass the
+                # table's width as num_pages_per_seq; single-job slots pass 0, one shared row)
                 dict(n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
                      page_size = PAGE_SIZE, head_dim = self.head_dim, K_pad = k_pad,
                      scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
-                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False),
+                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False, SEQ = q_len),
                 _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
@@ -741,6 +758,7 @@ class BCAttn:
             wts, scores, pool_idx, indices,
             k_fewq, k_expand, k_sp_split, k_sp_combine,
             fewq_gy, splits, split_len, programs,
+            seq_state,
         )
 
     def step(
@@ -771,13 +789,14 @@ class BCAttn:
             assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens"
             t_total = int(host_seqlens.max().item()) + q_len
             if t_total > self.qsa_threshold:
-                # sparse slots are single-job; every query row of the chunk gets its own
-                # selection (MTP-verify shapes included)
-                if bsz > 1 or not causal:
+                # every query row of the chunk gets its own selection (MTP-verify shapes included);
+                # host-scalar sparse slots are single-job, device-scalar ones (EXL3_QSA_DEVICE_SCALARS) take
+                # batches, each job scanning its own length
+                if not causal or (bsz > 1 and not qsa_device_scalars):
                     return None
                 regime = 1
                 # The generator usually passes positions as a tensor and leaves the scalar at
-                # 0; the scoring/expansion bounds consume the scalar
+                # 0; the host-scalar slots' scoring/expansion bounds consume the scalar
                 position = int(host_seqlens[0].item())
         if self.kv_conv:
             # The conv mode picks the convolution kernel, so each mode has its own slots

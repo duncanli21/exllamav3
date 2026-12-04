@@ -226,6 +226,12 @@ struct BC_Attention
         at::Tensor qsa_scores;   // (R, S_max) fp32 (fp16 accepted), -inf filled once
         at::Tensor qsa_pool_idx; // (R, KP_pool) i32 selected block ids
         at::Tensor qsa_indices;  // (R, K_pad) i32 expanded token indices
+        // Device-scalar sparse slots (batched, or graph-safe single job): (2, >= bsz) i32 per-job
+        // [q_pos0 = past length; scan width / bound = (past + q_len) / P], filled from
+        // cache_seqlens at the head of the sparse stages; the scorer/expander are MULTIROW
+        // compiles and the gather reads one block-table row per job
+        at::Tensor qsa_seq_state;
+        bool qsa_multirow = false;
         std::shared_ptr<TritonKernel> k_qsa_stage, k_qsa_raw_append, k_qsa_pool_update,
             k_qsa_fewq, k_qsa_expand, k_qsa_split, k_qsa_combine;
         int qsa_fewq_gy = 0;
@@ -404,7 +410,8 @@ struct BC_Attention
         int fewq_gy,
         int qsa_splits,
         int qsa_split_len,
-        int qsa_programs
+        int qsa_programs,
+        c10::optional<at::Tensor> seq_state
     );
 
     // Attaches the Inkling2-family statics to an already-configured slot, each for its armed stage group

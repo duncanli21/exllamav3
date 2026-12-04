@@ -933,7 +933,9 @@ void dsa_topk_merge_tiles
 // Per-job sequence state for the batched sparse-DSA graph stages (BC_MLAttention
 // MULTIROW slots): row 0 = q_pos0 (past length), row 1 = past + q_len, the scoring scan
 // width / causal clamp and the per-job top-k bound. Derived on device from the (graph-
-// patched) cache_seqlens tensor, so batched sparse replay needs no host-side state writes
+// patched) cache_seqlens tensor, so batched sparse replay needs no host-side state writes.
+// bound_div > 1 counts row 1 in pooled units, (past + q_len) / bound_div (BC_Attention QSA
+// device-scalar slots score the pooled plane)
 
 __global__ void dsa_seq_state_kernel
 (
@@ -941,14 +943,15 @@ __global__ void dsa_seq_state_kernel
     int* __restrict__ arr,               // (2, arr_stride) i32 out
     const int bsz,
     const int q_len,
-    const int arr_stride
+    const int arr_stride,
+    const int bound_div
 )
 {
     int b = threadIdx.x;
     if (b >= bsz) return;
     int sl = seqlens[b];
     arr[b] = sl;
-    arr[arr_stride + b] = sl + q_len;
+    arr[arr_stride + b] = (sl + q_len) / bound_div;
 }
 
 void dsa_seq_state_gr
@@ -957,7 +960,8 @@ void dsa_seq_state_gr
     at::Tensor& arr,                     // (2, arr_stride) i32, device static
     int bsz,
     int q_len,
-    Graph* graph
+    Graph* graph,
+    int bound_div
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(cache_seqlens.device());
@@ -967,12 +971,13 @@ void dsa_seq_state_gr
     TORCH_CHECK_DTYPE(arr, kInt);
     TORCH_CHECK(arr.dim() == 2 && arr.size(0) == 2 && arr.size(1) >= bsz && arr.is_contiguous(),
                 "dsa_seq_state: bad state array");
+    TORCH_CHECK(bsz <= 32 && bound_div >= 1, "dsa_seq_state: bsz <= 32, bound_div >= 1");
 
     dsa_seq_state_kernel<<<1, 32, 0, stream>>>
     (
         (const int*) cache_seqlens.data_ptr(),
         (int*) arr.data_ptr(),
-        bsz, q_len, (int) arr.size(1)
+        bsz, q_len, (int) arr.size(1), bound_div
     );
     cuda_check(cudaPeekAtLastError());
     if (graph)

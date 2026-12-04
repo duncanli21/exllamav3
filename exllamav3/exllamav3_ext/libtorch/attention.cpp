@@ -468,7 +468,8 @@ void BC_Attention::configure_slot_qsa
     int fewq_gy,
     int qsa_splits,
     int qsa_split_len,
-    int qsa_programs
+    int qsa_programs,
+    c10::optional<at::Tensor> seq_state
 )
 {
     TORCH_CHECK(qsa, "BC_Attention: configure_slot_qsa without set_qsa");
@@ -487,12 +488,24 @@ void BC_Attention::configure_slot_qsa
 
     if (regime == 1)
     {
-        // Sparse slots are single-job (bsz 1) but cover q_len 1..MAX_QLEN: every query row has
-        // its own index list, scored/expanded with per-row causal bounds (SEQ constexpr), and
-        // the gather kernel treats rows as its batch axis with a shared block-table row
-        TORCH_CHECK(bsz == 1 && q_len <= MAX_QLEN, "BC_Attention: QSA sparse slots are single-job");
+        // Sparse slots cover q_len 1..MAX_QLEN: every query row has its own index list, scored/expanded with
+        // per-row causal bounds (SEQ constexpr), and the gather kernel treats rows as its batch axis. Host-scalar
+        // slots are single-job (one shared block-table row, scan width / position patched per call);
+        // device-scalar slots (seq_state) take any batch: per-job widths and positions come from cache_seqlens
+        // on the device, so they also replay correctly inside a foreign capture (step graphs)
+        TORCH_CHECK((bsz == 1 || seq_state) && q_len <= MAX_QLEN,
+                    "BC_Attention: batched QSA sparse slots need the device-scalar form");
         TORCH_CHECK(wts && scores && pool_idx && indices && k_fewq && k_expand &&
                     k_split && k_combine, "BC_Attention: QSA sparse statics/kernels missing");
+        s.qsa_multirow = seq_state.has_value();
+        if (s.qsa_multirow)
+        {
+            TORCH_CHECK(seq_state.value().dtype() == at::kInt && seq_state.value().dim() == 2 &&
+                        seq_state.value().size(0) == 2 && seq_state.value().size(1) >= bsz &&
+                        seq_state.value().is_contiguous() && bsz <= 32,
+                        "BC_Attention: QSA seq_state must be contiguous int32 (2, >= bsz), bsz <= 32");
+            s.qsa_seq_state = seq_state.value();
+        }
         s.qsa_wts = wts.value();
         s.qsa_scores = scores.value();
         s.qsa_pool_idx = pool_idx.value();
@@ -925,11 +938,24 @@ void BC_Attention::run_gr
 
     if (qsa && regime == 1)
     {
-        // Sparse regime (bsz == 1, q_len == 1): rope the indexer queries, score the pooled
-        // plane (uniform head weights), select top-k blocks, expand to token indices plus the
-        // query's tail block, and gather-attend. The index list is a slot static; causality
-        // lives entirely in the selection
+        // Sparse regime: rope the indexer queries, score the pooled plane (uniform head weights),
+        // select top-k blocks, expand to token indices plus the query's tail block, and
+        // gather-attend. The index list is a slot static; causality lives entirely in the selection.
+        // Host-scalar slots (single job) take the scan width and query position as kernel
+        // arguments (patched per graph replay); device-scalar slots read them per job from the
+        // seq-state static, written here from cache_seqlens
+        const bool mr = s.qsa_multirow;
         int64_t t_scan = t_total / qsa_cr;
+        int* arr_pos = nullptr;
+        int* arr_bound = nullptr;
+        c10::optional<at::Tensor> arr_bound_t;
+        if (mr)
+        {
+            dsa_seq_state_gr(cache_seqlens, s.qsa_seq_state, bsz, q_len, graph, qsa_cr);
+            arr_pos = (int*) s.qsa_seq_state.data_ptr();
+            arr_bound = arr_pos + (int) s.qsa_seq_state.size(1);
+            arr_bound_t = s.qsa_seq_state.select(0, 1).narrow(0, 0, bsz);
+        }
         {
             c10::optional<at::Tensor> no_k = {};
             c10::optional<at::Tensor> no_ko = {};
@@ -946,49 +972,64 @@ void BC_Attention::run_gr
                 (void*) s.qsa_wts.data_ptr(),
                 (void*) qsa_pool_plane.data_ptr(),
                 (void*) s.qsa_scores.data_ptr(),
-                (void*) (uintptr_t) (uint32_t) (int) t_scan,
+                mr ? (void*) arr_bound : (void*) (uintptr_t) (uint32_t) (int) t_scan,
                 (void*) (uintptr_t) (uint32_t) R,
-                (void*) (uintptr_t) (uint32_t) (int) position,
-                (void*) (uintptr_t) (uint32_t) (int) t_scan,
+                mr ? (void*) arr_pos : (void*) (uintptr_t) (uint32_t) (int) position,
+                mr ? (void*) arr_bound : (void*) (uintptr_t) (uint32_t) (int) t_scan,
                 (void*) block_table.data_ptr(),
-                (void*) (uintptr_t) (uint32_t) 0,
+                (void*) (uintptr_t) (uint32_t) (mr ? (int) block_table.size(1) : 0),
             };
             s.k_qsa_fewq->launch(R, s.qsa_fewq_gy, 1, args, stream);
             if (graph)
             {
-                graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_T, 4, 4);
-                graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_qpos, 6, 4);
-                graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_bound_max, 7, 4);
+                if (!mr)
+                {
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_T, 4, 4);
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_qpos, 6, 4);
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_dsa_bound_max, 7, 4);
+                }
                 graph->record_param(s.k_qsa_fewq->handle(), GP_attn_block_table, 8);
+                if (mr)
+                    graph->record_param(s.k_qsa_fewq->handle(), GP_attn_num_pages, 9, 4);
                 graph->record_param(s.k_qsa_fewq->handle(), GP_end, 0);
             }
         }
-        // Eager calls scan only the freshly scored [0, t_scan): the static's tail can hold
-        // scores from an earlier, longer sequence. Graphs patch the scan width per replay
-        const at::Tensor qsa_scores = graph ? s.qsa_scores : s.qsa_scores.narrow(1, 0, t_scan);
         // See BC_MLAttention::run_gr: the eager pass has to allocate the split top-k workspace the captured
         // full-width scan will use
         if (!graph)
             dsa_topk_prepare(s.qsa_scores, (int) s.qsa_pool_idx.size(1));
-        dsa_topk_gr(qsa_scores, s.qsa_pool_idx, qsa_topk, graph);
+        if (mr)
+        {
+            // Per-job scan width from the seq state (t_seq = q_len rows per job): every column below it was
+            // written this call (finite below the row's causal bound, -inf from there), so no stale tail is read
+            dsa_topk_gr(s.qsa_scores, s.qsa_pool_idx, qsa_topk, graph, arr_bound_t, q_len);
+        }
+        else
+        {
+            // Eager calls scan only the freshly scored [0, t_scan): the static's tail can hold
+            // scores from an earlier, longer sequence. Graphs patch the scan width per replay
+            const at::Tensor qsa_scores = graph ? s.qsa_scores : s.qsa_scores.narrow(1, 0, t_scan);
+            dsa_topk_gr(qsa_scores, s.qsa_pool_idx, qsa_topk, graph);
+        }
         {
             std::vector<void*> args =
             {
                 (void*) s.qsa_pool_idx.data_ptr(),
                 (void*) s.qsa_indices.data_ptr(),
-                (void*) (uintptr_t) (uint32_t) (int) position,
+                mr ? (void*) arr_pos : (void*) (uintptr_t) (uint32_t) (int) position,
             };
             int k_pad = (int) s.qsa_indices.size(1);
             s.k_qsa_expand->launch(R, CEIL_DIVIDE(k_pad, 256), 1, args, stream);
-            if (graph)
+            if (graph && !mr)
             {
                 graph->record_param(s.k_qsa_expand->handle(), GP_dsa_qpos, 2, 4);
                 graph->record_param(s.k_qsa_expand->handle(), GP_end, 0);
             }
         }
         {
-            // num_pages_per_seq 0: the kernel's per-row "batch" index then always selects
-            // block-table row 0, shared by all q_len rows of the single job
+            // Host-scalar slots: num_pages_per_seq 0, so the kernel's per-row "batch" index always
+            // selects block-table row 0, shared by all q_len rows of the single job. Device-scalar
+            // slots: the kernel (SEQ = q_len) reads row (row / q_len), one per job
             std::vector<void*> args =
             {
                 (void*) s.q.data_ptr(),
@@ -999,7 +1040,7 @@ void BC_Attention::run_gr
                 (void*) s.partial_o.data_ptr(),
                 (void*) s.partial_ml.data_ptr(),
                 (void*) (intptr_t) (int) s.qsa_indices.size(1),
-                (void*) (intptr_t) 0,
+                (void*) (intptr_t) (mr ? (int) block_table.size(1) : 0),
                 (void*) (intptr_t) s.qsa_splits,
                 (void*) (intptr_t) s.qsa_split_len,
                 // Packed K/V pages: group scales + H32 (dead args for fp16 caches)
@@ -1011,6 +1052,8 @@ void BC_Attention::run_gr
             if (graph)
             {
                 graph->record_param(s.k_qsa_split->handle(), GP_attn_block_table, 3);
+                if (mr)
+                    graph->record_param(s.k_qsa_split->handle(), GP_attn_num_pages, 8, 4);
                 graph->record_param(s.k_qsa_split->handle(), GP_end, 0);
             }
         }
@@ -1318,8 +1361,12 @@ void BC_Attention::run
     if (qsa && regime == 1)
     {
         // Indexer-query rope, scoring/top-k bounds (in block units), tail expansion and the
-        // gathered attention. The index list and split configuration are slot statics
+        // gathered attention. The index list and split configuration are slot statics. Device-scalar
+        // slots patch only the seq-state source and the block-table geometry
+        const bool mr = s.qsa_multirow;
         int t_scan = (int) (t_total / qsa_cr);
+        if (mr)
+            params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());       // seq state
         if (inv_freq)
         {
             const at::Tensor& ivf = inv_freq_override ? inv_freq_override.value() : inv_freq.value();
@@ -1330,13 +1377,23 @@ void BC_Attention::run
             params.emplace_back(GP_rope_position_ids, position_ids ? (void*) position_ids.value().data_ptr() : nullptr);
             params.emplace_back(GP_rope_pid_stride, (void*) (uintptr_t) pid_stride);
         }
-        params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);
-        params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);
-        params.emplace_back(GP_dsa_bound_max, (void*) (uintptr_t) (uint32_t) t_scan);
+        if (!mr)
+        {
+            params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);
+            params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);
+            params.emplace_back(GP_dsa_bound_max, (void*) (uintptr_t) (uint32_t) t_scan);
+        }
         params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
-        params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);   // top-k
-        params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);   // expand
-        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());    // gather
+        if (mr)
+            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);           // scorer
+        else
+        {
+            params.emplace_back(GP_dsa_T, (void*) (uintptr_t) (uint32_t) t_scan);         // top-k
+            params.emplace_back(GP_dsa_qpos, (void*) (uintptr_t) (uint32_t) position);    // expand
+        }
+        params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());        // gather
+        if (mr)
+            params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
     }
     else
     {

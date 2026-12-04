@@ -45,11 +45,13 @@ void dsa_topk_merge_tiles
     const c10::optional<at::Tensor>& out_cnt,
     int64_t k
 );
+// bound_div: the bound row counts in units of that many tokens (the QSA pooled plane: (sl + q_len) / P)
 void dsa_seq_state_gr
 (
     const at::Tensor& cache_seqlens,
     at::Tensor& arr,
     int bsz,
     int q_len,
-    Graph* graph
+    Graph* graph,
+    int bound_div = 1
 );
