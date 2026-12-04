@@ -1,12 +1,13 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 import weakref
 
 from ..cache import Cache
 from ..model.config import no_default
 from ..model.model import Model
-from ..modules import RMSNorm, Attention, SlidingAttention, SWAState, GatedMLP
+from ..modules import RMSNorm, Attention, SlidingAttention, SWAState, GatedMLP, GatedResidual
 from ..modules.arch_specific.dflash import DFlashInputLayer
 from ..modules.arch_specific.dflash2 import DFlash2Block, DFlash2DynConv, DFlash2Selector
 from ..modules.attn import prepare_for_attn
@@ -24,6 +25,8 @@ from ..util.device_copy import to_device
 #     its own position and the selector walks candidates starting from the anchor.
 #   - Taps: reference reads HF hidden_states[target_layer_ids[i] + 1] = output
 #     of target layer id  =>  tap_shift 0 (exl3 export index = layer output).
+#     Gated-residual hyper-connection targets (Qwen4) tap the input of layer id + 1 as its
+#     attention site mixes it, not a stream mean of the output of layer id (hc_tap, attach_to).
 #   - Block attention direction: the checkpoint's "is_causal" decides whether block rows
 #     see later rows (reference default: causal only on sliding-window layers); windowed
 #     layers express it through (left, right) window bounds, see DFlashConfig.block_window.
@@ -75,6 +78,16 @@ class DFlash2Config(DFlashConfig):
             str, ["dflash_config->selector_softcap_mode", "selector_softcap_mode"], "before_correction")
         assert self.selector_softcap_mode in ("before_correction", "after_correction"), \
             "DFlash2 selector_softcap_mode must be before_correction or after_correction"
+        # Which state a hyper-connection target (gated-residual streams, Qwen4) hands over per tap:
+        #   attn_mix     the input of layer id + 1 as its attention reads it: the streams normed, gated and collapsed
+        #                by that layer's attention site. RadixArk's Qwen4-35B-A3B-Dflash2 is trained on this
+        #                (llama.cpp #33695: acceptance 0.22 -> 0.37 over the stream mean)
+        #   stream_mean  the mean over the streams of the output of layer id (upstream exllamav3's export)
+        # Default attn_mix; EXL3_DFLASH2_HC_TAP overrides the checkpoint for A/B runs
+        self.hc_tap = os.environ.get("EXL3_DFLASH2_HC_TAP") or self.read_cfg(
+            str, ["dflash_config->hc_tap", "hc_tap"], "attn_mix")
+        assert self.hc_tap in ("attn_mix", "stream_mean"), \
+            "DFlash2 hc_tap must be attn_mix or stream_mean"
         assert 0 < self.conv_kernel_size <= self.block_size, \
             "DFlash2 conv_kernel_size must be positive and no larger than block_size"
         assert self.conv_group_size > 0 and self.hidden_size % self.conv_group_size == 0, \
@@ -286,7 +299,17 @@ class DFlash2Model(Model):
         elif any(not 0 <= layer_id < target.config.num_hidden_layers
                  for layer_id in self.config.target_layer_ids):
             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
-        self.draft_verifier_params.pop("export_state_norm_keys", None)
+        elif getattr(self.config, "hc_tap", "attn_mix") == "attn_mix" and any(
+            isinstance(getattr(m, "attn_hc", None), GatedResidual) for m in target.modules
+        ):
+            # Gated-residual streams (Qwen4): the input of layer id + 1 as its attention site collapses it
+            # (TransformerBlock export_state_attn_in). The last layer has no successor site to read
+            taps = [layer_id + 1 for layer_id in self.config.target_layer_ids]
+            if max(taps) >= target.config.num_hidden_layers:
+                raise ValueError("DFlash2: a hyper-connection target can't tap its last layer (hc_tap attn_mix)")
+            verifier = {"export_state_attn_in": set(taps)}
+        for k in ("export_state_layers", "export_state_attn_in", "export_state_norm_keys"):
+            self.draft_verifier_params.pop(k, None)
         self.draft_verifier_params.update(verifier)
         self.input_layer.embed_modules = embed_modules
         self.attached_model = weakref.ref(target)

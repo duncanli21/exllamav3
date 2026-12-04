@@ -741,7 +741,10 @@ class Model(Model_TPMixin, Model_LSMixin):
                         max_batch_size,
                         self.cache_weakrefs,
                         autosplit_no_forward,
-                        draft_model.draft_verifier_params.get("export_state_layers") if draft_model else None,
+                        {
+                            k: v for k, v in draft_model.draft_verifier_params.items()
+                            if k in ("export_state_layers", "export_state_attn_in")
+                        } if draft_model else None,
                         attached,
                         attn_device,
                     )

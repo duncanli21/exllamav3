@@ -155,6 +155,10 @@ class TransformerBlock(Module):
         export_state = export_state and (
             (self.layer_idx in export_state and instance == 0) or (self.layer_idx, instance) in export_state
         )
+        # Layers whose attention input a drafter reads: on hyper-connection targets, the stream stack as this block's
+        # attention site normalizes, gates and collapses it (Qwen4 DFlash2 taps, see DFlash2Model.attach_to)
+        export_in = params.get("export_state_attn_in")
+        export_in = export_in and instance == 0 and self.layer_idx in export_in
 
         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
 
@@ -184,6 +188,12 @@ class TransformerBlock(Module):
                 y = self.attn_norm.forward(x, params, out_dtype = torch.half)
             else:
                 y = x.half()
+            if export_in and not isinstance(y, tuple):
+                s = params.get("export_states")
+                if not s:
+                    s = params["export_states"] = []
+                # Out of place: y may live in a static workspace the next hyper-connection site overwrites
+                s.append(y.clamp(-65504.0, 65504.0))
             if self.attn.device != self.device:
                 # Attention pinned to the split's attention device (Model.load attn_device): its fp16
                 # input and output are what crosses, the residual streams stay here

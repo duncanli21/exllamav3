@@ -121,7 +121,7 @@ class Model_LSMixin(ABC):
         max_batch_size: int,
         cache_weakrefs: dict,
         autosplit_no_forward: bool,
-        export_state_layers: set[int] | None = None,
+        draft_exports: dict | None = None,
         attached_modules: dict[int, list] | None = None,
         attn_device: torch.device | str | int | None = None,
     ):
@@ -134,10 +134,12 @@ class Model_LSMixin(ABC):
         # The measuring forwards below exist to observe VRAM allocation; modules with CPU-side
         # compute (CPU-offloaded experts) can skip the host work when they see this flag
         params["autosplit_measure"] = True
-        # Layers a draft model taps: their exported states accumulate in params over the measuring
-        # forwards, so each stays allocated on its device as it does through a real forward
-        if export_state_layers:
-            params["export_state_layers"] = set(export_state_layers)
+        # Layers a draft model taps (export_state_layers, export_state_attn_in): their exported states accumulate
+        # in params over the measuring forwards, so each stays allocated on its device as it does through a real
+        # forward
+        for k, v in (draft_exports or {}).items():
+            if v:
+                params[k] = set(v)
         # Modules of a drafter that loads alongside (Model.load_gen), keyed by the module here they
         # follow onto its device. They take their share of the device's budget right after it, and
         # go with it when it moves on
