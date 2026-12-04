@@ -81,6 +81,8 @@ class Qwen4ExpMTPInputLayer(Module):
 
         # Populated by attach_to()
         self.attached_model = None
+        # The drafter's own embedding table on its device (EXL3_MTP_LOCAL_HEAD), set by the model
+        self.local_embed = None
 
         self.caps.update({"x_cpu": True})
 
@@ -151,8 +153,14 @@ class Qwen4ExpMTPInputLayer(Module):
             * self.norm_hidden_w
         h = self.fc_hidden.forward(normed.half().contiguous(), params)         # (b, s, H, D)
 
-        # Token embedding via the attached model (in the TP output worker when the target is TP)
-        if not self.attached_model().loaded_tp:
+        # Token embedding: the rows the previous draft step already looked up, or the drafter's own table
+        # (EXL3_MTP_LOCAL_HEAD), else via the attached model (in the TP output worker when the target is TP)
+        draft_emb = params.get("draft_embedding") if self.local_embed is not None else None
+        if draft_emb is not None and tuple(draft_emb.shape[:-1]) == tuple(x.shape):
+            emb = draft_emb
+        elif self.local_embed is not None:
+            emb = self.local_embed.forward(x)
+        elif not self.attached_model().loaded_tp:
             emb = self.attached_model().modules[0].forward(x, params, out_dtype = torch.half)
         else:
             emb = self.attached_model().tp_producer.send(x)

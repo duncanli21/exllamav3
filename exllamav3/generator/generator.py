@@ -1383,8 +1383,9 @@ class Generator:
                 params["draft_window"] = window
                 params["draft_block_window"] = block_window
             batch_state = self.draft_model.forward(batch_ids, params)
-            lm_head = self.model.modules[self.model.logit_layer_idx]
-            batch_state = lm_head.prepare_for_device(batch_state, params)
+            if not self.draft_model.caps.get("draft_local_head"):
+                lm_head = self.model.modules[self.model.logit_layer_idx]
+                batch_state = lm_head.prepare_for_device(batch_state, params)
             new_ids = self.draft_model.sample_from_state(batch_state, params)
             draft_cols.append(new_ids)
             draft_emb = params.get("draft_embedding")
