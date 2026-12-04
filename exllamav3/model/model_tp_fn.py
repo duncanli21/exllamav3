@@ -96,7 +96,9 @@ def mp_model_worker(
 
     with torch.inference_mode():
         local_context = init_pg(device, active_devices, output_device, backend_args)
-        local_context["inf_consumer"] = SMConsumer(producer, device = device, pin_memory = True)
+        # The CPU reduce helper (device -1) never copies to a GPU, and registering the arena would create a CUDA
+        # context on cuda:0 in it (~156 MiB on a 2080 Ti) just to pin memory nothing uses
+        local_context["inf_consumer"] = SMConsumer(producer, device = device, pin_memory = device >= 0)
 
         # Dispatch loop
         while True:
@@ -107,7 +109,8 @@ def mp_model_worker(
             msg = conn.recv()
             if msg == "quit":
                 log_tp(device, f"Child worker exiting")
-                torch.cuda.synchronize()
+                if device >= 0:
+                    torch.cuda.synchronize()
                 local_context["inf_consumer"].close()
                 local_context["backend"].close()
                 break

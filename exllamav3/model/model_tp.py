@@ -583,16 +583,16 @@ class Model_TPMixin:
         active_devices.append(self.tp_output_device)
 
         # Fix a TP crash on gfx1100: a loading thread's first CUDA call, made mid-load,
-        # can hang the ROCm runtime (no PCIe atomics). Warm the thread's per-device state up front,
-        # leaving the current device as it was
+        # can hang the ROCm runtime (no PCIe atomics). Warm the thread's state for the output device up front,
+        # leaving the current device as it was. Only that device: this process runs the output rank (and any
+        # attached modules) itself, every other active device belongs to a spawned worker, and touching one here
+        # would leave a CUDA context (~180 MiB on a 2080 Ti) on it in this process for nothing
         torch.cuda.init()
-        current = torch.cuda.current_device()
-        for d in active_devices:
-            torch.cuda.set_device(d)
-            w = torch.zeros(1, device = torch.device("cuda", d))
-            torch.cuda.synchronize(d)
+        out = torch.device("cuda", self.tp_output_device)
+        with torch.cuda.device(out):
+            w = torch.zeros(1, device = out)
+            torch.cuda.synchronize(out)
             del w
-        torch.cuda.set_device(current)
 
         # Attached modules go first, so that the split is planned around what they take
         attached_bytes = 0
