@@ -122,8 +122,8 @@ def fa75_prefill(device) -> bool:
 
 
 def sm75_rel_prefill(device) -> bool:
-    """Factored relative-bias prefill without a window (Inkling's full-attention layers) on cutlass FMHA instead
-    of the Triton kernels, which have no tensor-core dot on sm_75 (sm_75 default; EXL3_SM75_REL_PREFILL)"""
+    """Causal factored relative-bias prefill (Inkling's full-attention and sliding-window layers) on cutlass FMHA
+    instead of the Triton kernels, which have no tensor-core dot on sm_75 (sm_75 default; EXL3_SM75_REL_PREFILL)"""
     return _sm75_switch("EXL3_SM75_REL_PREFILL", device)
 
 

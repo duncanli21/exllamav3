@@ -1338,6 +1338,7 @@ class SlidingAttention(Module):
                     rel_bias = rel_bias,
                     k_new = k,
                     v_new = v,
+                    cache_seqlens_host = hots,
                 )
             else:
                 assert rel_bias is None and (sinks is None or sinks.dim() == 1), \

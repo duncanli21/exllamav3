@@ -2969,23 +2969,24 @@ def _window_prefill_ok(q, q_len, window_left, window_right, softcap, has_sinks):
     )
 
 
-def _fmha_lse(q_b, k_b, v_b, scale, masked, bias = None):
+def _fmha_lse(q_b, k_b, v_b, scale, masked, bias = None, out = None):
     """Attention of one sequence through cutlass FMHA (PyTorch's memory-efficient SDPA kernel; tensor cores on
     sm_75) with its log-sum-exp. q_b (q_len, Hq, D), k_b / v_b (L, Hkv, D) fp16, last dim contiguous; masked:
     bottom-right causal (row i sees key j <= i + L - q_len), else every key; bias: an additive fp16 logit term
     (Hkv, Hq / Hkv, q_len, L). The GQA group runs as the heads of one batch entry per kv head over stride-0
     expanded K/V, so no copies. Returns o (q_len, Hq, D) fp16 and lse (q_len, Hq) fp32, natural log, -inf for
-    rows that see no key (their o is not used)"""
+    rows that see no key (their o is not used); written into out = (o, lse) when given"""
     q_len, n_q, d = q_b.shape
     n_kv = k_b.shape[1]
     n_k = k_b.shape[0]
     if masked and n_k < q_len:
         # The kernel gets a bottom-right frame with more queries than keys wrong (rows near the start see keys
         # past their bound, rows that see none report lse 0), so only the rows that see a key go in
+        assert bias is None and out is None
         r0 = q_len - n_k
         o = torch.zeros_like(q_b)
         lse = torch.full((q_len, n_q), -float("inf"), dtype = torch.float32, device = q_b.device)
-        o[r0:], lse[r0:] = _fmha_lse(q_b[r0:], k_b, v_b, scale, True)
+        _fmha_lse(q_b[r0:], k_b, v_b, scale, True, out = (o[r0:], lse[r0:]))
         return o, lse
     g = n_q // n_kv
     qv = q_b.view(q_len, n_kv, g, d).permute(1, 0, 2, 3)
@@ -2994,19 +2995,26 @@ def _fmha_lse(q_b, k_b, v_b, scale, masked, bias = None):
     o, lse = torch.ops.aten._efficient_attention_forward(
         qv, kv, vv, bias, None, None, None, None, 0.0, 2 if masked else 0, True, scale = scale,
     )[:2]
-    return o.permute(1, 0, 2, 3).reshape(q_len, n_q, d), lse[:, :, :q_len].permute(2, 0, 1).reshape(q_len, n_q)
+    o = o.permute(1, 0, 2, 3)                   # (q_len, Hkv, g, D)
+    lse = lse[:, :, :q_len].permute(2, 0, 1)    # (q_len, Hkv, g)
+    if out is not None:
+        out[0].view(q_len, n_kv, g, d).copy_(o)
+        out[1].view(q_len, n_kv, g).copy_(lse)
+        return out
+    return o.reshape(q_len, n_q, d), lse.reshape(q_len, n_q)
 
 
-# Query rows per near-pass FMHA call: the call spans rows + rel_extent - 1 keys (a 1.25x overcount of the
-# rel_extent keys a row needs at 256 rows) and stages a (n_q_heads, rows, keys) fp16 bias
+# Query rows per near-pass FMHA call: the call spans rows + band - 1 keys (a 1.25x overcount of the 1024
+# keys a row needs at 256 rows) and stages a (n_q_heads, rows, keys) fp16 bias
 _SM75_NEAR_ROWS = int(os.environ.get("EXL3_SM75_NEAR_ROWS", "256"))
 
 
-def _sm75_near_attend(q_b, kn, vn, k_lo, past, r_b, bank, scale):
-    """Near keys of a relative-bias prefill on cutlass FMHA: row i (absolute past + i) attends keys at distance
-    0 <= d < extent with logit bias r_b[i] . bank[:, d]. kn / vn (L, Hkv, D) hold absolute keys k_lo.. dense.
-    Per block of query rows, one FMHA call over the block's key span with an additive bias that is -inf
-    outside each row's band. Returns o (q_len, Hq, D) fp16 and lse (q_len, Hq) fp32 (every row sees itself)"""
+def _sm75_near_attend(q_b, kn, vn, k_lo, past, r_b, bank, scale, band):
+    """Near keys of a relative-bias prefill on cutlass FMHA: row i (absolute past + i) attends the keys at
+    distance 0 <= d < band, with logit bias r_b[i] . bank[:, d] where d < extent. kn / vn (L, Hkv, D) hold
+    absolute keys k_lo.. dense. Per block of query rows, one FMHA call over the block's key span with an
+    additive bias that is -inf outside each row's band. Returns o (q_len, Hq, D) fp16 and lse (q_len, Hq) fp32
+    (every row sees itself)"""
     q_len, n_q, hd = q_b.shape
     n_kv = kn.shape[1]
     g = n_q // n_kv
@@ -3014,46 +3022,64 @@ def _sm75_near_attend(q_b, kn, vn, k_lo, past, r_b, bank, scale):
     dev = q_b.device
     o = torch.empty_like(q_b)
     lse = torch.empty((q_len, n_q), dtype = torch.float32, device = dev)
+    neg_inf = torch.full((), -float("inf"), dtype = torch.half, device = dev)
+    # The band geometry of a block depends on (distance of its first row to its first key, rows, keys) only:
+    # every block past the first band - 1 positions shares one
+    geometry = {}
     for a in range(0, q_len, _SM75_NEAR_ROWS):
         qb = min(_SM75_NEAR_ROWS, q_len - a)
-        s0 = max(0, past + a - (extent - 1))
+        s0 = max(0, past + a - (band - 1))
         e0 = past + a + qb
         n = e0 - s0
-        t = torch.matmul(r_b[a:a + qb], bank).permute(1, 0, 2)                     # (Hq, qb, extent)
-        dist = (past + a - s0) + torch.arange(qb, device = dev)[:, None] - torch.arange(n, device = dev)[None, :]
-        valid = (dist >= 0) & (dist < extent)
+        key = (past + a - s0, qb, n)
+        if key not in geometry:
+            dist = key[0] + torch.arange(qb, device = dev)[:, None] - torch.arange(n, device = dev)[None, :]
+            geometry[key] = (
+                (dist >= 0) & (dist < band),
+                dist.clamp(0, extent - 1).expand(n_q, -1, -1),
+                dist < extent if band > extent else None,
+            )
+        valid, idx, in_extent = geometry[key]
+        t = torch.matmul(r_b[a:a + qb].transpose(0, 1), bank)                       # (Hq, qb, extent)
+        tb = t.gather(2, idx)
+        if in_extent is not None:
+            tb = torch.where(in_extent, tb, torch.zeros((), dtype = torch.half, device = dev))
         # bias rows padded to 16 elements (cutlass alignment); -inf outside the band (the future, the far keys)
         bias = torch.empty((n_q, qb, -(-n // 16) * 16), dtype = torch.half, device = dev)[..., :n]
-        neg_inf = torch.full((), -float("inf"), dtype = torch.half, device = dev)
-        torch.where(valid, t.gather(2, dist.clamp(0, extent - 1).expand(n_q, -1, -1)), neg_inf, out = bias)
-        o[a:a + qb], lse[a:a + qb] = _fmha_lse(
+        torch.where(valid, tb, neg_inf, out = bias)
+        _fmha_lse(
             q_b[a:a + qb], kn[s0 - k_lo:e0 - k_lo], vn[s0 - k_lo:e0 - k_lo], scale, False,
-            bias = bias.view(n_kv, g, qb, n),
+            bias = bias.view(n_kv, g, qb, n), out = (o[a:a + qb], lse[a:a + qb]),
         )
     return o, lse
 
 
 def _sm75_rel_prefill(q, out, k_cache, v_cache, block_table, cache_seqlens, seqlens_host, kv_append_len,
                       new_kv_mode, k_new, v_new, staging_slices, staged_dense, scale, r_states, bank, sinks,
-                      has_sinks, sink_rows, page_size):
+                      has_sinks, sink_rows, page_size, window_left):
     """Factored relative-bias prefill (Inkling) on sm_75 tensor cores, without the Triton kernels (FMA dots
     there). Per sequence, query row i (absolute position total - q_len + i) splits its keys in two:
-    - far, every key at least extent back (j <= total - q_len + i - extent): no bias, a bottom-right causal
-      frame over keys [0, total - extent), one cutlass FMHA call (or one per staging slice, merged by lse)
-    - near, distances 0..extent-1: FMHA with an additive bias band (_sm75_near_attend)
+    - far (no window), every key at least extent back (j <= total - q_len + i - extent): no bias, a
+      bottom-right causal frame over keys [0, total - extent), one cutlass FMHA call (or one per staging
+      slice, merged by lse)
+    - near, distances 0..extent-1 (with a window: 0..window_left): FMHA with an additive bias band
+      (_sm75_near_attend)
     then the two and the sink logit merge by log-sum-exp into out.
 
     Key sources: the staged dense window (identity pages), a fp16 paged cache (pages viewed or gathered), the
-    direct new K/V (NEW_KV 2), or sliced staging (bsz 1): slices of the scratch's width are dequantized and
-    attended in turn, all but the last (which ends at the far bound and holds every near key) unmasked."""
+    direct new K/V (NEW_KV 2), cache pages below the chunk plus the chunk's K/V (NEW_KV 1, windowed only: the
+    band's keys are copied into one span), or sliced staging (bsz 1, no window): slices of the scratch's
+    width are dequantized and attended in turn, all but the last (which ends at the far bound and holds every
+    near key) unmasked."""
     bsz, q_len, n_q, hd = q.shape
-    n_kv = k_cache.shape[2] if new_kv_mode != 2 else k_new.shape[2]
+    n_kv = k_new.shape[2] if new_kv_mode else k_cache.shape[2]
     extent = bank.shape[1]
+    band = window_left + 1 if window_left >= 0 else extent
     for b in range(bsz):
         total = seqlens_host[b] + kv_append_len
         past = total - q_len
-        f_end = total - extent
-        k_lo = max(0, past - (extent - 1))
+        f_end = total - extent if window_left < 0 else 0
+        k_lo = max(0, past - (band - 1))
         o_far = lse_far = None
 
         def attend(kb, vb, masked):
@@ -3076,6 +3102,17 @@ def _sm75_rel_prefill(q, out, k_cache, v_cache, block_table, cache_seqlens, seql
             if f_end > 0:
                 attend(k_new[b, :f_end], v_new[b, :f_end], True)
             kn, vn = k_new[b, k_lo:total], v_new[b, k_lo:total]
+        elif new_kv_mode == 1:
+            # windowed: cache keys [k_lo, past) then the chunk's own K/V (a gather, not _window_buffers: its
+            # contiguity probe would sync the host once per sequence)
+            kn, vn = k_new[b], v_new[b]
+            if past > k_lo:
+                p_lo = k_lo // page_size
+                pages = block_table[b, p_lo:-(-past // page_size)]
+                r0, r1 = k_lo - p_lo * page_size, past - p_lo * page_size
+                kb = k_cache.index_select(0, pages).view(-1, n_kv, hd)[r0:r1]
+                vb = v_cache.index_select(0, pages).view(-1, n_kv, hd)[r0:r1]
+                kn, vn = torch.cat((kb, kn)), torch.cat((vb, vn))
         elif staging_slices is not None:
             from ...ext import exllamav3_ext as ext
             sk_cache, sk_scales, sv_cache, sv_scales, kd, vd, sbt, w, npps = staging_slices
@@ -3097,19 +3134,22 @@ def _sm75_rel_prefill(q, out, k_cache, v_cache, block_table, cache_seqlens, seql
             base = p_last * page_size
             kn, vn = kd_flat[k_lo - base:total - base], vd_flat[k_lo - base:total - base]
         else:
+            # no window: every page from 0 (the far keys); a window: the band's pages only
+            p_lo = 0 if window_left < 0 else k_lo // page_size
             n_pg = -(-total // page_size)
             if staged_dense:
-                p0 = b * block_table.shape[1]
-                kb = k_cache[p0:p0 + n_pg].view(-1, n_kv, hd)
-                vb = v_cache[p0:p0 + n_pg].view(-1, n_kv, hd)
+                p0 = b * block_table.shape[1] + p_lo
+                kb = k_cache[p0:p0 + n_pg - p_lo].view(-1, n_kv, hd)
+                vb = v_cache[p0:p0 + n_pg - p_lo].view(-1, n_kv, hd)
             else:
                 from .torch import _window_buffers
-                kb, vb = _window_buffers(k_cache, v_cache, block_table[b, :n_pg], n_kv, hd)
+                kb, vb = _window_buffers(k_cache, v_cache, block_table[b, p_lo:n_pg], n_kv, hd)
             if f_end > 0:
                 attend(kb[:f_end], vb[:f_end], True)
-            kn, vn = kb[k_lo:total], vb[k_lo:total]
+            base = p_lo * page_size
+            kn, vn = kb[k_lo - base:total - base], vb[k_lo - base:total - base]
 
-        o_near, lse_near = _sm75_near_attend(q[b], kn, vn, k_lo, past, r_states[b], bank, scale)
+        o_near, lse_near = _sm75_near_attend(q[b], kn, vn, k_lo, past, r_states[b], bank, scale, band)
 
         m = lse_near
         if o_far is not None:
@@ -3158,6 +3198,7 @@ def paged_attn_triton_prefill(
     v_new: torch.Tensor | None = None,
     rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
                                             # then also be per query, (bsz, q_len, q_heads)
+    cache_seqlens_host: list | None = None,  # cache_seqlens on the host, when the caller has them (saves a sync)
 ) -> torch.Tensor:
     """Prefill (large q_len) attention over the paged cache.
 
@@ -3288,19 +3329,23 @@ def paged_attn_triton_prefill(
         k_scales, v_scales, qck, qcv = q, q, 0, 0
         h32 = q
 
-    # sm_75: Triton has no tensor-core dot there (tl.dot lowers to FMA, ~1-3% of the HMMA rate), so a factored
-    # relative-bias prefill without a window (Inkling's full-attention layers) runs on cutlass FMHA instead
-    # (_sm75_rel_prefill). Sliced staging (a window wider than the scratch) takes that path too at bsz 1 when
-    # the last slice holds every near key
+    # sm_75: Triton has no tensor-core dot there (tl.dot lowers to FMA, ~1-3% of the HMMA rate), so a causal
+    # factored relative-bias prefill (Inkling's full-attention and sliding-window layers) runs on cutlass FMHA
+    # instead (_sm75_rel_prefill). Without a window, sliced staging (a window wider than the scratch) takes that
+    # path too at bsz 1 when the last slice holds every near key; with one, the band's keys come from the cache,
+    # the chunk's own K/V or both (the sliding-window state). Like the fused kernel, a right window is ignored
     sm75_rel = (
         isinstance(rel_bias, tuple) and not ROCM and _sm75_rel_prefill_on(q.device) and causal and
-        window_left < 0 and (softcap or 0.0) == 0.0 and new_kv_mode != 1 and qc is None and
-        head_dim % 8 == 0 and hd_pad <= 128 and
+        (softcap or 0.0) == 0.0 and qc is None and head_dim % 8 == 0 and hd_pad <= 128 and
+        (new_kv_mode != 1 if window_left < 0 else staging_slices is None) and
         block_m is None and block_n is None and num_warps is None and num_stages is None and num_splits is None
     )
     seqlens_host = None
     if sm75_rel:
-        seqlens_host = [0] * bsz if new_kv_mode == 2 else cache_seqlens.tolist()
+        seqlens_host = (
+            [0] * bsz if new_kv_mode == 2 else
+            list(cache_seqlens_host) if cache_seqlens_host is not None else cache_seqlens.tolist()
+        )
         if staging_slices is not None:
             total0 = seqlens_host[0] + kv_append_len
             p_last = max(0, -(-total0 // page_size) - staging_slices[7])
@@ -3340,7 +3385,7 @@ def paged_attn_triton_prefill(
                 return _sm75_rel_prefill(
                     q, out, k_cache, v_cache, block_table, cache_seqlens, seqlens_host, kv_append_len, new_kv_mode,
                     k_new, v_new, staging_slices, staged_dense, float(softmax_scale), rel, rel_bank, sinks,
-                    has_sinks, sink_rows, page_size,
+                    has_sinks, sink_rows, page_size, int(window_left),
                 )
 
             far_bm = 128
