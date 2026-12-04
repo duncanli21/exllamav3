@@ -662,7 +662,7 @@ class BCAttn:
                  eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1), 2, 1,
             pointer_range_32 = pr32)
 
-        wts = scores = pool_idx = indices = None
+        wts = scores = pool_idx = indices = seq_state = None
         k_fewq = k_expand = k_sp_split = k_sp_combine = None
         fewq_gy = splits = split_len = programs = 0
         if regime == 1:
